@@ -122,3 +122,64 @@ def test_messen_nimmt_gruppe_und_nachkommen_aber_nichts_fremdes(ci):
     lauf, kb = w.messen(tabelle)
     assert lauf == {100, 101, 102}
     assert kb == 7000
+
+
+# --- Haertung nach Cloud-Security (5cafbead) --------------------------------------------------------
+
+DOPPELFORK = """
+import os, subprocess, sys, time
+# p1 mit eigener Sitzung; p1 forkt p2 (gleiche Gruppe) und endet nach 1 s. p2 haengt dann an launchd,
+# wartet, bis p1 weg ist, und zieht erst dann Speicher.
+code = (
+    "import os, sys, time\\n"
+    "pid = os.fork()\\n"
+    "if pid == 0:\\n"
+    "    open(sys.argv[2], 'w').write(str(os.getpid()))\\n"
+    "    time.sleep(1.6)\\n"
+    "    x = b'\\\\x01' * (300 * 1024 * 1024)\\n"
+    "    time.sleep(30)\\n"
+    "else:\\n"
+    "    time.sleep(1.0)\\n"
+)
+subprocess.Popen([sys.executable, "-c", code, "x", sys.argv[1]], start_new_session=True)
+time.sleep(20)
+"""
+
+
+def test_doppelfork_bleibt_ueber_die_gruppe_im_lauf(ci, tmp_path, monkeypatch):
+    (tmp_path / "doppelfork.py").write_text(DOPPELFORK)
+    pidfile = tmp_path / "enkel2.pid"
+    rc, dauer, log = _gate(ci, monkeypatch, f"studio-ci run probe . none 60 10 0 -- {sys.executable} "
+                                           f"{tmp_path / 'doppelfork.py'} {pidfile}")
+    assert rc == 123, log
+    assert dauer < 15
+    enkel = int(pidfile.read_text())
+    ende = time.time() + 5
+    while time.time() < ende:
+        try:
+            os.kill(enkel, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.1)
+    else:
+        pytest.fail(f"Enkel {enkel} aus dem Doppel-Fork lebt noch")
+
+
+def test_kill_trifft_keine_neu_vergebene_pid(ci, monkeypatch):
+    # Lauf {100 (Wurzel), 200}; 200 stirbt auf TERM, seine PID geht an einen fremden Prozess
+    # (ppid 1, eigene Gruppe). 100 ignoriert TERM. KILL darf nur 100 bzw. Gruppe 100 treffen.
+    vorher = [(100, 1, 100, 1000), (200, 100, 100, 1000)]
+    nachher = [(100, 1, 100, 1000), (200, 1, 900, 10)]
+    tabellen = iter([nachher])
+    gesendet = []
+    monkeypatch.setattr(ci, "TERM_WARTEN_S", 0.2, raising=False)
+    monkeypatch.setattr(ci.os, "kill", lambda pid, sig: gesendet.append(("kill", pid, sig)))
+    monkeypatch.setattr(ci.os, "killpg", lambda g, sig: gesendet.append(("killpg", g, sig)))
+    monkeypatch.setattr(ci, "_lebt", lambda pid: True)
+    monkeypatch.setattr(ci.os, "getpgid", lambda _p: 4242)
+    w = ci.SpeicherWaechter([100], 0.001, out=open(os.devnull, "w"), intervall=1, ps=lambda: next(tabellen))
+    lauf, _kb = w.messen(vorher)
+    w._beenden(lauf)
+    kill = [(art, z) for art, z, sig in gesendet if sig == ci.signal.SIGKILL]
+    assert ("kill", 200) not in kill and ("killpg", 900) not in kill, gesendet
+    assert ("killpg", 100) in kill and ("kill", 100) in kill, gesendet

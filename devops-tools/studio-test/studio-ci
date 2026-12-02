@@ -49,6 +49,7 @@ SPEICHER_GB_VORGABE = 8.0
 MAX_SPEICHER_GB = 16.0
 MIN_SPEICHER_GB = 0.05
 SPEICHER_INTERVALL = 2.0
+TERM_WARTEN_S = 5.0
 RC_SPEICHER = 123
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 RUN_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
@@ -513,8 +514,12 @@ class SpeicherWaechter:
     """Beendet einen Lauf, wenn seine Prozesse zusammen mehr als die Grenze belegen (#4720).
 
     Zum Lauf gehört jeder Prozess in der Prozessgruppe eines Startprozesses (start_new_session, also
-    pgid == pid) und jeder, der per ppid davon abstammt, auch mit eigener Sitzung (setsid). macOS setzt
-    weder RLIMIT_AS noch RLIMIT_RSS durch, darum misst der Wächter selbst."""
+    pgid == pid) und jeder, der per ppid davon abstammt, auch mit eigener Sitzung (setsid). Dazu jede
+    Prozessgruppe, die der Wächter je bei einem Prozess des Laufs gesehen hat: Ein Doppel-Fork (setsid,
+    fork, Elternteil endet) haengt den Enkel an launchd, seine Gruppe bleibt aber die alte (#4720,
+    Cloud-Security). Endet der Elternteil schon vor der ersten Messung (unter 2 s), bleibt er unsichtbar;
+    das ist eine Grenze von macOS ohne cgroups. macOS setzt weder RLIMIT_AS noch RLIMIT_RSS durch, darum
+    misst der Wächter selbst."""
 
     def __init__(self, wurzeln, grenze_gb: float, out, intervall: float = None, ps=ps_tabelle):
         self.wurzeln = {int(p) for p in wurzeln}
@@ -528,6 +533,7 @@ class SpeicherWaechter:
         self.ausgeloest = False
         self.hoechst_kb = 0
         self._ps_gemeldet = False
+        self.gesehene_gruppen: set = set()
 
     def start(self):
         self._faden.start()
@@ -543,7 +549,8 @@ class SpeicherWaechter:
         kinder = {}
         for pid, ppid, _pgid, _rss in tabelle:
             kinder.setdefault(ppid, []).append(pid)
-        lauf = {pid for pid, _ppid, pgid, _rss in tabelle if pgid in self.wurzeln or pid in self.wurzeln}
+        gruppen = self.wurzeln | self.gesehene_gruppen
+        lauf = {pid for pid, _ppid, pgid, _rss in tabelle if pgid in gruppen or pid in self.wurzeln}
         offen = list(lauf)
         while offen:
             for kind in kinder.get(offen.pop(), ()):
@@ -551,6 +558,9 @@ class SpeicherWaechter:
                     lauf.add(kind)
                     offen.append(kind)
         lauf.discard(os.getpid())
+        eigene_gruppe = os.getpgid(0)
+        self.gesehene_gruppen |= {pgid for pid, _ppid, pgid, _rss in tabelle
+                                  if pid in lauf and pgid > 1 and pgid != eigene_gruppe}
         return lauf, sum(rss for pid, _ppid, _pgid, rss in tabelle if pid in lauf)
 
     def _laufen(self):
@@ -572,8 +582,23 @@ class SpeicherWaechter:
                 return
 
     def _beenden(self, lauf):
+        gruppen = set(self.wurzeln | self.gesehene_gruppen)
         for sig in (signal.SIGTERM, signal.SIGKILL):
-            for gruppe in self.wurzeln:
+            if sig == signal.SIGKILL:
+                # PIDs koennen in den 5 s neu vergeben sein, auch an einen Nachbarlauf unter derselben
+                # UID: nur noch, was eine frische Messung zum Lauf zaehlt (#4720, Cloud-Security).
+                try:
+                    tabelle = self._ps()
+                except (OSError, subprocess.SubprocessError, ValueError) as e:
+                    log(self.out, f"Speicherwächter: ps vor KILL nicht lesbar ({e}), nur die Gruppen")
+                    tabelle = None
+                if tabelle is not None:
+                    aktuell, _kb = self.messen(tabelle)
+                    lauf = set(lauf) & aktuell
+                    gruppen &= {pgid for pid, _ppid, pgid, _rss in tabelle if pid in aktuell}
+                else:
+                    lauf = set()
+            for gruppe in gruppen:
                 try:
                     os.killpg(gruppe, sig)
                 except (ProcessLookupError, PermissionError):  # Gruppe schon leer
@@ -584,7 +609,7 @@ class SpeicherWaechter:
                 except (ProcessLookupError, PermissionError):
                     pass
             if sig == signal.SIGTERM:
-                ende = time.time() + 5
+                ende = time.time() + TERM_WARTEN_S
                 while time.time() < ende and any(_lebt(p) for p in lauf):
                     time.sleep(0.2)
 
