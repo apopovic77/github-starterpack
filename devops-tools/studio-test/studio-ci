@@ -58,6 +58,22 @@ GLOB_RE = re.compile(r"^(?!/)(?!.*\.\.)[A-Za-z0-9._/*?\[\]-]{1,200}$")
 TEILE_RE = re.compile(r"^teile=([1-9]|1[0-6])$")
 PY_CANDIDATES = ["/opt/homebrew/bin/python3.13", "/opt/homebrew/bin/python3", "/usr/bin/python3"]
 RSYNC_CANDIDATES = ["/opt/homebrew/bin/rsync", "/usr/bin/rsync"]
+# #4758 (Cloud ae955d7c, 02.12.2026): Am 02.12. hing auf studio das Dateisystem rechnerweit (auch mount, top,
+# launchctl), bis der Watchdog den Rechner neu startete. Wir legen deshalb vor jedem Befehl eine Gesundheitsprobe
+# ein (a) und starten Läufe mit Hintergrund-QoS für CPU und Platte (b).
+GESUND_TIMEOUT_S = 3.0
+# {HOME} statt ~/ci: Die Probe läuft vor ensure_dirs(). stat ohne BSD-Optionen und mount aus /sbin oder /bin, damit die
+# Tests auch unter Linux (arkserver) laufen; die Ausgabe wird ohnehin verworfen (Cloud-Security M1, #4758).
+MOUNT = next((p for p in ("/sbin/mount", "/bin/mount") if os.path.exists(p)), "/sbin/mount")
+GESUND_PROBEN = [["/usr/bin/stat", "{HOME}"], [MOUNT]]
+PS_U = ["/bin/ps", "-axo", "stat="]
+U_GRENZE = 5                                  # ab so vielen Prozessen im Zustand U gilt der Rechner als hängend
+RC_UNGESUND = 255                             # wie "nicht erreichbar": studio-test und Pipeline rechnen selbst
+TASKPOLICY = "/usr/sbin/taskpolicy"
+# -c utility: niedrigere QoS als Jaschas Arbeit, aber auf allen Kernen. Nicht -b (Hintergrund): Das legt die Läufe unter
+# macOS auf die Effizienzkerne und drosselt die Platte stark. Die Takt-Suite brauchte am 02.12. so über 30 min statt
+# 9 min (Takt 23, rc 124 bei 71–82 %).
+TASKPOLICY_ARGS = ["-c", "utility"]
 BREW_PATH = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 
@@ -71,6 +87,48 @@ def first_existing(paths):
         if os.path.exists(p):
             return p
     return None
+
+
+def _probe(cmd, mit_ausgabe=False):
+    """(ok, ausgabe, grund). Wartet hoechstens GESUND_TIMEOUT_S. Ein Kind, das im Dateisystem haengt, laesst sich
+    oft nicht beenden: Dann wird nicht auf es gewartet, nur gemeldet."""
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE if mit_ausgabe else subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        return False, "", f"{cmd[0]} nicht ausführbar ({type(e).__name__})"
+    try:
+        aus, _ = p.communicate(timeout=GESUND_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        try:
+            p.kill()
+        except OSError:
+            pass
+        return False, "", f"{os.path.basename(cmd[0])} antwortet nicht in {GESUND_TIMEOUT_S:.0f} s"
+    if p.returncode != 0:
+        return False, "", f"{os.path.basename(cmd[0])} rc={p.returncode}"
+    return True, (aus or b"").decode("utf-8", "replace"), ""
+
+
+def ungesund():
+    """#4758 a: Grund, wenn studio gerade nicht rechnen sollte, sonst None."""
+    for cmd in GESUND_PROBEN:
+        ok, _aus, grund = _probe([str(HOME) if x == "{HOME}" else x for x in cmd])
+        if not ok:
+            return grund
+    ok, aus, grund = _probe(PS_U, mit_ausgabe=True)
+    if not ok:
+        return grund
+    n = sum(1 for z in aus.split() if z.startswith("U"))
+    if n >= U_GRENZE:
+        return f"{n} Prozesse im Zustand U (Grenze {U_GRENZE})"
+    return None
+
+
+def mit_vorrang(cmd):
+    """#4758 b: Läufe mit Utility-QoS und nice starten, Jaschas Arbeit geht vor."""
+    vorne = [TASKPOLICY] + TASKPOLICY_ARGS if os.path.exists(TASKPOLICY) else []
+    return vorne + ["/usr/bin/nice", "-n", str(NICE)] + cmd
 
 
 def ensure_dirs():
@@ -93,6 +151,9 @@ def gate():
         argv = shlex.split(raw)
     except ValueError:
         die("Befehl nicht lesbar")
+    grund = ungesund()
+    if grund:
+        die(f"ungesund, kein Lauf: {grund}", RC_UNGESUND)
     if argv and argv[0] in ("rsync", "/usr/bin/rsync", "/opt/homebrew/bin/rsync"):
         gate_rsync(argv[1:])
     elif argv and argv[0] in ("studio-ci", str(Path(__file__).resolve())):
@@ -732,7 +793,7 @@ def run_parts(run_id, workdir, command, env, run_tmp, parts, timeout, out):
         tdir = run_tmp / f"teil{k}"
         tdir.mkdir(mode=0o700)
         logf = open(RUNS / f"{run_id}.teil{k}.log", "wb")
-        p = subprocess.Popen(["/usr/bin/nice", "-n", str(NICE)] + command + files, cwd=workdir,
+        p = subprocess.Popen(mit_vorrang(command + files), cwd=workdir,
                              env={**env, "TMPDIR": str(tdir), "STUDIO_TEIL": str(k)}, stdout=logf,
                              stderr=subprocess.STDOUT, start_new_session=True)
         procs.append((k, p, logf, len(files)))
@@ -816,7 +877,7 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
                 rc = run_parts(run_id, workdir, command, env, run_tmp, parts, timeout, out)
                 log(out, f"Ende rc={rc} nach {time.time() - t0:.1f} s")
                 return rc
-            p = subprocess.Popen(["/usr/bin/nice", "-n", str(NICE)] + command, cwd=workdir, env=env,
+            p = subprocess.Popen(mit_vorrang(command), cwd=workdir, env=env,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
             def pump():
                 for line in iter(p.stdout.readline, b""):
@@ -913,14 +974,16 @@ def cmd_aufraeumen(_args):
 
 
 def main(argv, from_gate=False):
+    # Das Gate zuerst: ensure_dirs() legt Ordner an und hinge selbst, wenn das Volume hängt. gate() prüft vorher
+    # (Cloud-Security M2, #4758); gate_rsync und main(…, from_gate=True) rufen ensure_dirs() danach.
+    if argv and argv[0] == "gate" and not from_gate:
+        return gate()
     ensure_dirs()
     if not argv:
         die("Befehl fehlt: run|status|log|ping|aufraeumen")
     cmd, args = argv[0], argv[1:]
     table = {"run": lambda a: cmd_run(a, from_gate), "status": cmd_status, "log": cmd_log,
              "ping": cmd_ping, "aufraeumen": cmd_aufraeumen}
-    if cmd == "gate" and not from_gate:
-        return gate()
     if cmd not in table:
         die(f"unbekannt: {cmd}")
     return table[cmd](args)
