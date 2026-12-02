@@ -140,6 +140,24 @@ auf. Dann baut studio-ci ohne Vorgabe und schreibt einen Hinweis in die Ausgabe.
 - **Node:** Private Pakete aus GitHub Packages (z. B. `@arkturian/…`) brauchen auf studio einen
   Lese-Token. `.npmrc` geht nie mit. Ohne Token bricht `npm ci` mit 401 ab.
 
+### Grenzen je Lauf
+
+- **Zeit:** höchstens 30 min, danach endet der Lauf mit rc 124 („Zeitlimit … überschritten“).
+- **Speicher (#4720):** Alle Prozesse eines Laufs zusammen dürfen höchstens `STUDIO_CI_SPEICHER_GB`
+  belegen, Vorgabe 8 GB, gekappt auf 16. Gezählt wird die RSS jedes Prozesses in der Gruppe eines
+  Startprozesses und jedes Nachkommen, auch mit eigener Sitzung. Bei `teile=N` gilt die Grenze für alle
+  Teile zusammen. Ein Wächter misst alle 2 s. Über der Grenze beendet er den Lauf (TERM, nach 5 s KILL),
+  Meldung „Speichergrenze 8 GB überschritten (gemessen M GB), abgebrochen“, **rc 123**. Am Ende jedes
+  Laufs steht „Speicher höchstens X GB“.
+- Den Wert setzt nur die Umgebung des Zwangsbefehls in `authorized_keys`, etwa
+  `command="STUDIO_CI_SPEICHER_GB=8 /Users/agentos-ci/bin/studio-ci gate"`, nicht der Aufrufer.
+  Anlass: Am 26.11. und 02.12.2026 wuchs je ein Lauf auf über 19 GB, auf einem Rechner, den wir mit P3 teilen.
+- **Rückweg:** die vorige `studio-ci` zurück an ihren Ort (Punkt 2 unten). Es gibt keine Daten.
+  Zuletzt geprobt am 02.12.2026: zurück auf ab324258 um 11:26:03Z, `studio-ci ping` ok. Wieder vor auf
+  d61b1676 um 11:26:03Z, `ping` ok. Die Sicherung liegt unter `/var/root/studio-ci.vor-4720-*`.
+- **Auf studio heute:** agentos-ci mit `STUDIO_CI_SPEICHER_GB=8`, agentos-release vorerst mit 16, bis die
+  Zeilen „Speicher höchstens“ der Release-Suite zeigen, wie viel sie braucht.
+
 ### Was nie mitgeht
 
 `.git` (auch als Datei in einem git worktree), `node_modules`, `.venv`, `venv`, `.env*`, `*.key`, `*.pem`, `*.p12`, `secrets/`,

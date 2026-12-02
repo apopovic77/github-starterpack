@@ -12,6 +12,10 @@ Grenze: Tests führen beliebigen Code des Repos aus, also auch Code als agentos-
 verhindert Shell, Portweiterleitung und Pfade außerhalb von ~/ci. Die Trennung zu allem anderen auf
 studio leistet der Benutzer agentos-ci selbst (kein Admin, kein Zugriff auf fremde Bereiche).
 authorized_keys und dieses Skript gehören deshalb root und sind für agentos-ci nicht schreibbar.
+
+Grenzen je Lauf: Zeit höchstens MAX_TIMEOUT (rc 124). Speicher aller Prozesse des Laufs zusammen höchstens
+STUDIO_CI_SPEICHER_GB, Vorgabe 8, gekappt auf 16 (rc 123, #4720). Die Speichergrenze setzt nur die Umgebung
+des Zwangsbefehls in authorized_keys, nicht der Aufrufer.
 """
 import fcntl
 import fnmatch
@@ -39,6 +43,13 @@ SLOTS = CI / "slots"
 MAX_SLOTS = int(os.environ.get("STUDIO_CI_SLOTS", "3"))
 NICE = int(os.environ.get("STUDIO_CI_NICE", "10"))
 MAX_TIMEOUT = 30 * 60
+# Speichergrenze je Lauf (#4720): RSS aller Prozesse des Laufs zusammen. Am 26.11. und 02.12.2026 wuchs je ein
+# Lauf auf über 19 GB, auf einem Rechner, den wir mit P3 teilen.
+SPEICHER_GB_VORGABE = 8.0
+MAX_SPEICHER_GB = 16.0
+MIN_SPEICHER_GB = 0.05
+SPEICHER_INTERVALL = 2.0
+RC_SPEICHER = 123
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 RUN_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 REL_RE = re.compile(r"^(?!/)(?!.*\.\.)[A-Za-z0-9._/-]{0,200}$")
@@ -462,6 +473,122 @@ def raise_nofile(out):
     log(out, f"offene Dateien bleiben bei {soft}")
 
 
+# --------------------------------------------------------------------------- Speicher (#4720)
+
+def speicher_grenze_gb() -> float:
+    """Grenze aus STUDIO_CI_SPEICHER_GB (Umgebung des Zwangsbefehls), Vorgabe 8, zwischen 0,05 und 16."""
+    roh = os.environ.get("STUDIO_CI_SPEICHER_GB", "").strip()
+    try:
+        wert = float(roh) if roh else SPEICHER_GB_VORGABE
+    except ValueError:
+        wert = SPEICHER_GB_VORGABE
+    if wert != wert:  # NaN
+        wert = SPEICHER_GB_VORGABE
+    return min(max(wert, MIN_SPEICHER_GB), MAX_SPEICHER_GB)
+
+
+def ps_tabelle():
+    """(pid, ppid, pgid, rss in KB) aller Prozesse. Wirft, wenn ps nicht antwortet."""
+    txt = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,pgid=,rss="], capture_output=True, text=True,
+                         timeout=10, check=True).stdout
+    zeilen = []
+    for z in txt.splitlines():
+        t = z.split()
+        if len(t) == 4 and all(x.isdigit() for x in t):
+            zeilen.append(tuple(int(x) for x in t))
+    return zeilen
+
+
+def _lebt(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # PID schon an einen fremden Prozess vergeben
+        return False
+
+
+class SpeicherWaechter:
+    """Beendet einen Lauf, wenn seine Prozesse zusammen mehr als die Grenze belegen (#4720).
+
+    Zum Lauf gehört jeder Prozess in der Prozessgruppe eines Startprozesses (start_new_session, also
+    pgid == pid) und jeder, der per ppid davon abstammt, auch mit eigener Sitzung (setsid). macOS setzt
+    weder RLIMIT_AS noch RLIMIT_RSS durch, darum misst der Wächter selbst."""
+
+    def __init__(self, wurzeln, grenze_gb: float, out, intervall: float = None, ps=ps_tabelle):
+        self.wurzeln = {int(p) for p in wurzeln}
+        self.grenze_gb = grenze_gb
+        self.grenze_kb = int(grenze_gb * 1024 * 1024)
+        self.out = out
+        self.intervall = SPEICHER_INTERVALL if intervall is None else intervall
+        self._ps = ps
+        self._halt = threading.Event()
+        self._faden = threading.Thread(target=self._laufen, daemon=True)
+        self.ausgeloest = False
+        self.hoechst_kb = 0
+        self._ps_gemeldet = False
+
+    def start(self):
+        self._faden.start()
+        return self
+
+    def stop(self):
+        self._halt.set()
+        self._faden.join(timeout=15)
+        log(self.out, f"Speicher höchstens {self.hoechst_kb / 1048576:.1f} GB (Grenze {self.grenze_gb:g} GB)")
+
+    def messen(self, tabelle):
+        """(Prozesse des Laufs, RSS-Summe in KB) aus einer ps-Tabelle."""
+        kinder = {}
+        for pid, ppid, _pgid, _rss in tabelle:
+            kinder.setdefault(ppid, []).append(pid)
+        lauf = {pid for pid, _ppid, pgid, _rss in tabelle if pgid in self.wurzeln or pid in self.wurzeln}
+        offen = list(lauf)
+        while offen:
+            for kind in kinder.get(offen.pop(), ()):
+                if kind not in lauf:
+                    lauf.add(kind)
+                    offen.append(kind)
+        lauf.discard(os.getpid())
+        return lauf, sum(rss for pid, _ppid, _pgid, rss in tabelle if pid in lauf)
+
+    def _laufen(self):
+        while not self._halt.wait(self.intervall):
+            try:
+                tabelle = self._ps()
+            except (OSError, subprocess.SubprocessError, ValueError) as e:
+                if not self._ps_gemeldet:  # sichtbar machen, nicht verschlucken
+                    log(self.out, f"Speicherwächter: ps nicht lesbar ({e}), Grenze in diesem Takt ungeprüft")
+                    self._ps_gemeldet = True
+                continue
+            lauf, kb = self.messen(tabelle)
+            self.hoechst_kb = max(self.hoechst_kb, kb)
+            if kb > self.grenze_kb:
+                self.ausgeloest = True
+                log(self.out, f"Speichergrenze {self.grenze_gb:g} GB überschritten "
+                              f"(gemessen {kb / 1048576:.1f} GB), abgebrochen")
+                self._beenden(lauf)
+                return
+
+    def _beenden(self, lauf):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            for gruppe in self.wurzeln:
+                try:
+                    os.killpg(gruppe, sig)
+                except (ProcessLookupError, PermissionError):  # Gruppe schon leer
+                    pass
+            for pid in lauf:  # Nachkommen mit eigener Sitzung
+                try:
+                    os.kill(pid, sig)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            if sig == signal.SIGTERM:
+                ende = time.time() + 5
+                while time.time() < ende and any(_lebt(p) for p in lauf):
+                    time.sleep(0.2)
+
+
 # --------------------------------------------------------------------------- Slots
 
 def take_slot(out, wait_max):
@@ -585,6 +712,15 @@ def run_parts(run_id, workdir, command, env, run_tmp, parts, timeout, out):
                              stderr=subprocess.STDOUT, start_new_session=True)
         procs.append((k, p, logf, len(files)))
     log(out, f"{len(parts)} Teile gestartet ({sum(n for *_, n in procs)} Dateien)")
+    waechter = SpeicherWaechter([p.pid for _k, p, _logf, _n in procs], speicher_grenze_gb(), out).start()
+    try:
+        return _teile_abwarten(run_id, procs, t0, timeout, out, waechter)
+    finally:
+        waechter.stop()
+
+
+def _teile_abwarten(run_id, procs, t0, timeout, out, waechter):
+    """Wartet auf alle Teile; Zeitlimit wie bisher, rc 123, wenn der Speicherwächter abgebrochen hat."""
     deadline = t0 + timeout
     rcs = {}
     while len(rcs) < len(procs):
@@ -616,6 +752,8 @@ def run_parts(run_id, workdir, command, env, run_tmp, parts, timeout, out):
             log(out, f"Zeitlimit {timeout} s überschritten, abgebrochen")
             return 124
         time.sleep(0.5)
+    if waechter.ausgeloest:
+        return RC_SPEICHER
     bad = [rc for rc in rcs.values() if rc != 0]
     return bad[0] if bad else 0
 
@@ -661,6 +799,7 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
                     out.flush()
             reader = threading.Thread(target=pump, daemon=True)
             reader.start()
+            waechter = SpeicherWaechter([p.pid], speicher_grenze_gb(), out).start()
             try:
                 rc = p.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -675,6 +814,10 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
                         continue
                 log(out, f"Zeitlimit {timeout} s überschritten, abgebrochen")
                 rc = 124
+            finally:
+                waechter.stop()
+            if waechter.ausgeloest:
+                rc = RC_SPEICHER
             reader.join(timeout=5)
             log(out, f"Ende rc={rc} nach {time.time() - t0:.1f} s")
     except SystemExit as e:
