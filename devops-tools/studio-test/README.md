@@ -153,6 +153,10 @@ auf. Dann baut studio-ci ohne Vorgabe und schreibt einen Hinweis in die Ausgabe.
   `command="STUDIO_CI_SPEICHER_GB=8 /Users/agentos-ci/bin/studio-ci gate"`, nicht der Aufrufer.
   Anlass: Am 26.11. und 02.12.2026 wuchs je ein Lauf auf über 19 GB, auf einem Rechner, den wir mit P3 teilen.
 - **Rückweg:** die vorige `studio-ci` zurück an ihren Ort (Punkt 2 unten). Es gibt keine Daten.
+  Zuletzt geprobt am 02.12.2026: zurück auf ab324258 um 11:26:03Z, `studio-ci ping` ok. Wieder vor auf
+  d61b1676 um 11:26:03Z, `ping` ok. Die Sicherung liegt unter `/var/root/studio-ci.vor-4720-*`.
+- **Auf studio heute:** agentos-ci mit `STUDIO_CI_SPEICHER_GB=8`, agentos-release vorerst mit 16, bis die
+  Zeilen „Speicher höchstens“ der Release-Suite zeigen, wie viel sie braucht.
 
 ### Was nie mitgeht
 
