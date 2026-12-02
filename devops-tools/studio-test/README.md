@@ -172,6 +172,7 @@ Der Betrieb kann alle `studio-test`-Läufe am Kern anhalten, etwa bei hoher Last
   - Es gibt keinen Abgleich und keinen Rückfall auf arkserver.
   - `status`, `log` und `ping` gehen weiter.
 - **Freigeben:** Datei löschen. Ist sie da, aber nicht lesbar, gilt der Lauf als pausiert.
+- **Nicht während `RELEASE_SUITE_ORT=studio` setzen:** `ping` geht durch, aber `studio-test --streng` in `release.yml` bekäme rc 75 und lenkte die Takt-Suite selbst auf `lokal` um. Für studio als Ganzes ist die Sperre (c) der richtige Schalter.
 - **Die Release-Suite** ruft `studio-test` nur mit `RELEASE_SUITE_ORT=studio` auf. Bei `lokal` berührt die Pause sie nicht.
 - **Test:** `tests/test_studio_test_pause.py`.
 

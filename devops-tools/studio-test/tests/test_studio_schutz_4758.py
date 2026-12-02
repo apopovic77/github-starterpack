@@ -66,11 +66,29 @@ def test_ein_prozess_in_U_unter_der_grenze(gesund, monkeypatch):
     assert ci.ungesund() is None
 
 
-def test_probe_setzt_den_arbeitsordner_ein(gesund, monkeypatch, tmp_path):
-    monkeypatch.setattr(ci, "GESUND_PROBEN", [["/bin/test", "-d", "{CI}"]])
+def test_probe_setzt_das_heimverzeichnis_ein(gesund, monkeypatch, tmp_path):
+    monkeypatch.setattr(ci, "HOME", tmp_path)
+    monkeypatch.setattr(ci, "GESUND_PROBEN", [["/bin/test", "-d", "{HOME}"]])
     assert ci.ungesund() is None
-    monkeypatch.setattr(ci, "CI", tmp_path / "fehlt")
+    monkeypatch.setattr(ci, "HOME", tmp_path / "fehlt")
     assert "rc=1" in ci.ungesund()
+
+
+def test_proben_ohne_bsd_optionen_und_mit_vorhandenem_mount():
+    # M1: stat -f "%N" kennt GNU-stat nicht, mount liegt unter Linux in /bin.
+    assert ci.GESUND_PROBEN[0] == ["/usr/bin/stat", "{HOME}"]
+    assert ci.GESUND_PROBEN[1][0] in ("/sbin/mount", "/bin/mount")
+
+
+def test_gate_prueft_vor_ensure_dirs(monkeypatch):
+    # M2: main(["gate"]) darf nichts anlegen, bevor die Probe gelaufen ist.
+    monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "studio-ci ping")
+    reihenfolge = []
+    monkeypatch.setattr(ci, "ensure_dirs", lambda: reihenfolge.append("ensure_dirs"))
+    monkeypatch.setattr(ci, "ungesund", lambda: reihenfolge.append("ungesund") or "mount antwortet nicht in 3 s")
+    with pytest.raises(SystemExit) as e:
+        ci.main(["gate"])
+    assert e.value.code == 255 and reihenfolge == ["ungesund"]
 
 
 def test_gate_lehnt_ungesund_mit_255_ab(monkeypatch):

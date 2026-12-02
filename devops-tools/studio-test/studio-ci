@@ -62,7 +62,10 @@ RSYNC_CANDIDATES = ["/opt/homebrew/bin/rsync", "/usr/bin/rsync"]
 # launchctl), bis der Watchdog den Rechner neu startete. Wir legen deshalb vor jedem Befehl eine Gesundheitsprobe
 # ein (a) und starten Läufe mit Hintergrund-QoS für CPU und Platte (b).
 GESUND_TIMEOUT_S = 3.0
-GESUND_PROBEN = [["/usr/bin/stat", "-f", "%N", "{CI}"], ["/sbin/mount"]]
+# {HOME} statt ~/ci: Die Probe läuft vor ensure_dirs(). stat ohne BSD-Optionen und mount aus /sbin oder /bin, damit die
+# Tests auch unter Linux (arkserver) laufen; die Ausgabe wird ohnehin verworfen (Cloud-Security M1, #4758).
+MOUNT = next((p for p in ("/sbin/mount", "/bin/mount") if os.path.exists(p)), "/sbin/mount")
+GESUND_PROBEN = [["/usr/bin/stat", "{HOME}"], [MOUNT]]
 PS_U = ["/bin/ps", "-axo", "stat="]
 U_GRENZE = 5                                  # ab so vielen Prozessen im Zustand U gilt der Rechner als hängend
 RC_UNGESUND = 255                             # wie "nicht erreichbar": studio-test und Pipeline rechnen selbst
@@ -110,7 +113,7 @@ def _probe(cmd, mit_ausgabe=False):
 def ungesund():
     """#4758 a: Grund, wenn studio gerade nicht rechnen sollte, sonst None."""
     for cmd in GESUND_PROBEN:
-        ok, _aus, grund = _probe([str(CI) if x == "{CI}" else x for x in cmd])
+        ok, _aus, grund = _probe([str(HOME) if x == "{HOME}" else x for x in cmd])
         if not ok:
             return grund
     ok, aus, grund = _probe(PS_U, mit_ausgabe=True)
@@ -971,14 +974,16 @@ def cmd_aufraeumen(_args):
 
 
 def main(argv, from_gate=False):
+    # Das Gate zuerst: ensure_dirs() legt Ordner an und hinge selbst, wenn das Volume hängt. gate() prüft vorher
+    # (Cloud-Security M2, #4758); gate_rsync und main(…, from_gate=True) rufen ensure_dirs() danach.
+    if argv and argv[0] == "gate" and not from_gate:
+        return gate()
     ensure_dirs()
     if not argv:
         die("Befehl fehlt: run|status|log|ping|aufraeumen")
     cmd, args = argv[0], argv[1:]
     table = {"run": lambda a: cmd_run(a, from_gate), "status": cmd_status, "log": cmd_log,
              "ping": cmd_ping, "aufraeumen": cmd_aufraeumen}
-    if cmd == "gate" and not from_gate:
-        return gate()
     if cmd not in table:
         die(f"unbekannt: {cmd}")
     return table[cmd](args)
