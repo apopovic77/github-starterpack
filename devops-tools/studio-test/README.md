@@ -174,6 +174,22 @@ Der Betrieb kann alle `studio-test`-Läufe am Kern anhalten, etwa bei hoher Last
 - **Die Release-Suite** ruft `studio-test` nur mit `RELEASE_SUITE_ORT=studio` auf. Bei `lokal` berührt die Pause sie nicht.
 - **Test:** `tests/test_studio_test_pause.py`.
 
+### Schutz für studio (#4758, 02.12.2026)
+
+Anlass: Am 02.12. hing auf studio das Dateisystem rechnerweit (auch `mount`, `top`, `launchctl`), bis der Watchdog den Rechner neu startete. Unsere Läufe waren Opfer, nicht Ursache. Sie sollen aber nicht mithängen und nichts nachschieben.
+- **a) Gesundheitsprobe im Gate** (`studio-ci`):
+  - Vor jedem Befehl laufen `stat` auf `~/ci` und `mount`, je mit 3 s Zeitgrenze, dazu die Zahl der Prozesse im Zustand U (Grenze 5).
+  - Schlägt eins davon an, endet das Gate mit rc 255 und `studio-ci: ungesund, kein Lauf: <Grund>`.
+  - Für studio-test und `suite.yml` heißt das „nicht erreichbar“: Sie rechnen selbst auf arkserver.
+  - Ein Prüfprozess, der im Dateisystem hängt, wird nicht abgewartet.
+- **b) Vorrang:** Läufe starten mit `taskpolicy -b` (Hintergrund-QoS für CPU und Platte) und `nice`. Jaschas Arbeit geht vor.
+- **c) Sperre am Kern** (`studio-test`):
+  - Liegt `/var/lib/agentos/studio-gesperrt` (eine Zeile Grund) vor, rechnen Läufe sofort gedrosselt auf arkserver. Mit `--streng` bekommt der Aufrufer rc 255.
+  - `ping` endet mit 255, also rechnet auch die Release-Suite auf dem Runner.
+  - `status` und `log` gehen weiter.
+  - Freigeben: Datei löschen. Die Pause (siehe oben) geht der Sperre vor.
+- **Test:** `tests/test_studio_schutz_4758.py`, 17 Fälle.
+
 ### Was nie mitgeht
 
 `.git` (auch als Datei in einem git worktree), `node_modules`, `.venv`, `venv`, `.env*`, `*.key`, `*.pem`, `*.p12`, `secrets/`,

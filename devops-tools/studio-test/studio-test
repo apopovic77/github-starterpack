@@ -77,6 +77,11 @@ FALLBACK_RC = 75
 # einem für alle lesbaren Ordner; ist sie da, aber nicht lesbar, gilt der Lauf als pausiert.
 PAUSE_DATEI = Path("/var/lib/agentos/studio-test.pause")
 PAUSE_RC = 75
+# #4758 c (Cloud ae955d7c): studio sperren, ohne die Läufe anzuhalten. Liegt die Datei vor, gilt studio als nicht
+# erreichbar: Läufe rechnen sofort gedrosselt auf arkserver (im strengen Modus bekommt der Aufrufer rc 255),
+# `ping` endet mit rc 255, also rechnet auch die Release-Suite (suite.yml) auf dem Runner. status und log gehen weiter.
+SPERR_DATEI = Path("/var/lib/agentos/studio-gesperrt")
+SPERR_RC = 255
 
 
 def say(msg):
@@ -403,8 +408,22 @@ def pausiert():
     return " ".join(grund.split())[:300] or "ohne Angabe"
 
 
+def gesperrt():
+    """Grund der studio-Sperre aus SPERR_DATEI, oder None. Nicht lesbar gilt als gesperrt."""
+    try:
+        grund = SPERR_DATEI.read_text(encoding="utf-8", errors="replace").strip()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f"Sperrdatei {SPERR_DATEI} nicht lesbar ({type(e).__name__})"
+    return " ".join(grund.split())[:300] or "ohne Angabe"
+
+
 def main():
     argv = sys.argv[1:]
+    if argv and argv[0] == "ping" and gesperrt() is not None:
+        say(f"studio gesperrt: {gesperrt()}")
+        return SPERR_RC
     if argv and argv[0] in ("status", "log", "ping"):
         r = ssh(["studio-ci"] + argv)
         return r.returncode
@@ -463,6 +482,9 @@ def main():
             conf["teile"] = 1
     if local:
         return run_local(root, conf, extra, timeout)
+    sperre = gesperrt()
+    if sperre is not None:
+        return fallback(root, conf, extra, timeout, SPERR_RC, f"studio gesperrt ({sperre})")
 
     extra_src = abgleich_dir(root, ws, conf)
     rc, dt = sync(root, ws, dry, extra_src)
