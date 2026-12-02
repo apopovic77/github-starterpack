@@ -152,6 +152,10 @@ auf. Dann baut studio-ci ohne Vorgabe und schreibt einen Hinweis in die Ausgabe.
 - Den Wert setzt nur die Umgebung des Zwangsbefehls in `authorized_keys`, etwa
   `command="STUDIO_CI_SPEICHER_GB=8 /Users/agentos-ci/bin/studio-ci gate"`, nicht der Aufrufer.
   Anlass: Am 26.11. und 02.12.2026 wuchs je ein Lauf auf über 19 GB, auf einem Rechner, den wir mit P3 teilen.
+- **Grenzen des Wächters:** Prozessgruppen, die er einmal bei einem Prozess des Laufs gesehen hat, zählen
+  weiter, auch wenn der Elternteil endet (Doppel-Fork). Ein Doppel-Fork, dessen Elternteil schon vor der
+  ersten Messung (unter 2 s) endet, bleibt unsichtbar. macOS hat für normale Benutzer weder cgroups noch
+  einen Subreaper. Vor dem KILL misst er neu und trifft nur, was dann noch zum Lauf zählt.
 - **Rückweg:** die vorige `studio-ci` zurück an ihren Ort (Punkt 2 unten). Es gibt keine Daten.
   Zuletzt geprobt am 02.12.2026: zurück auf ab324258 um 11:26:03Z, `studio-ci ping` ok. Wieder vor auf
   d61b1676 um 11:26:03Z, `ping` ok. Die Sicherung liegt unter `/var/root/studio-ci.vor-4720-*`.
