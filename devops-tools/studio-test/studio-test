@@ -71,6 +71,12 @@ PIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,100}==[A-Za-z0-9][A-Za-z0-9.+
 PYVER_RE = re.compile(r"^3\.[0-9]{1,2}$")
 DIENST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 FALLBACK_RC = 75
+# Betrieb kann Läufe am Kern anhalten, etwa bei hoher Last oder während einer Release-Suite (Cloud 11acd05f,
+# 02.12.2026). Liegt die Datei vor, endet jeder Lauf sofort mit rc 75 (EX_TEMPFAIL, später erneut) und ihrem Text,
+# ohne Abgleich, ohne Rückfall auf arkserver und ohne --local. status, log und ping gehen weiter. Die Datei liegt in
+# einem für alle lesbaren Ordner; ist sie da, aber nicht lesbar, gilt der Lauf als pausiert.
+PAUSE_DATEI = Path("/var/lib/agentos/studio-test.pause")
+PAUSE_RC = 75
 
 
 def say(msg):
@@ -386,6 +392,17 @@ def run_local(root: Path, conf, extra, timeout):
     return bad[0] if bad else 0
 
 
+def pausiert():
+    """Grund der Pause aus PAUSE_DATEI, oder None, wenn keine Pause gilt."""
+    try:
+        grund = PAUSE_DATEI.read_text(encoding="utf-8", errors="replace").strip()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f"Pausendatei {PAUSE_DATEI} nicht lesbar ({type(e).__name__})"
+    return " ".join(grund.split())[:300] or "ohne Angabe"
+
+
 def main():
     argv = sys.argv[1:]
     if argv and argv[0] in ("status", "log", "ping"):
@@ -394,6 +411,10 @@ def main():
     if argv and argv[0] in ("-h", "--help", "help"):
         print(__doc__)
         return 0
+    grund = pausiert()
+    if grund is not None:
+        say(f"pausiert: {grund}. Bitte später erneut versuchen.")
+        return PAUSE_RC
     extra = []
     if "--" in argv:
         i = argv.index("--")

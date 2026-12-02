@@ -162,6 +162,18 @@ auf. Dann baut studio-ci ohne Vorgabe und schreibt einen Hinweis in die Ausgabe.
 - **Auf studio heute:** agentos-ci mit `STUDIO_CI_SPEICHER_GB=8`, agentos-release vorerst mit 16, bis die
   Zeilen „Speicher höchstens“ der Release-Suite zeigen, wie viel sie braucht.
 
+### Pause am Kern (02.12.2026)
+
+Der Betrieb kann alle `studio-test`-Läufe am Kern anhalten, etwa bei hoher Last oder während einer Release-Suite.
+- **Schalten:** Datei `/var/lib/agentos/studio-test.pause` (root, 0644) mit einer Zeile Grund, z. B. „bis Takt 23 live ist“.
+- **Wirkung:** Jeder Lauf endet sofort mit rc 75 und der Meldung `studio-test: pausiert: <Grund>. Bitte später erneut versuchen.`
+  - Das gilt auch für `--local`, `--detach` und `-n`.
+  - Es gibt keinen Abgleich und keinen Rückfall auf arkserver.
+  - `status`, `log` und `ping` gehen weiter.
+- **Freigeben:** Datei löschen. Ist sie da, aber nicht lesbar, gilt der Lauf als pausiert.
+- **Die Release-Suite** ruft `studio-test` nur mit `RELEASE_SUITE_ORT=studio` auf. Bei `lokal` berührt die Pause sie nicht.
+- **Test:** `tests/test_studio_test_pause.py`.
+
 ### Was nie mitgeht
 
 `.git` (auch als Datei in einem git worktree), `node_modules`, `.venv`, `venv`, `.env*`, `*.key`, `*.pem`, `*.p12`, `secrets/`,
