@@ -183,7 +183,8 @@ Anlass: Am 02.12. hing auf studio das Dateisystem rechnerweit (auch `mount`, `to
   - Schlägt eins davon an, endet das Gate mit rc 255 und `studio-ci: ungesund, kein Lauf: <Grund>`.
   - Für studio-test und `suite.yml` heißt das „nicht erreichbar“: Sie rechnen selbst auf arkserver.
   - Ein Prüfprozess, der im Dateisystem hängt, wird nicht abgewartet.
-- **b) Vorrang:** Läufe starten mit `taskpolicy -b` (Hintergrund-QoS für CPU und Platte) und `nice`. Jaschas Arbeit geht vor.
+- **b) Vorrang:** Läufe starten mit `taskpolicy -c utility` und `nice`. Jaschas Arbeit geht vor, die Läufe nutzen aber alle Kerne.
+  - Erst war es `-b`. Das legt die Läufe unter macOS auf die Effizienzkerne und drosselt die Platte. Die Takt-Suite von Takt 23 brauchte damit über 30 min statt 9 min (rc 124 bei 71–82 %), deshalb seit 02.12. 17:0xZ `utility`.
 - **c) Sperre am Kern** (`studio-test`):
   - Liegt `/var/lib/agentos/studio-gesperrt` (eine Zeile Grund) vor, rechnen Läufe sofort gedrosselt auf arkserver. Mit `--streng` bekommt der Aufrufer rc 255.
   - `ping` endet mit 255, also rechnet auch die Release-Suite auf dem Runner.

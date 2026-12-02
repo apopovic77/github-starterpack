@@ -99,7 +99,12 @@ def test_mit_vorrang_taskpolicy_vorne(monkeypatch, tmp_path):
     tp = tmp_path / "taskpolicy"
     tp.write_text("")
     monkeypatch.setattr(ci, "TASKPOLICY", str(tp))
-    assert ci.mit_vorrang(["pytest", "-q"]) == [str(tp), "-b", "/usr/bin/nice", "-n", str(ci.NICE), "pytest", "-q"]
+    assert ci.mit_vorrang(["pytest", "-q"]) == [str(tp), "-c", "utility", "/usr/bin/nice", "-n", str(ci.NICE), "pytest", "-q"]
+
+
+def test_kein_hintergrund_qos():
+    # -b legt die Läufe auf die Effizienzkerne (Takt 23, 02.12.: über 30 min statt 9 min).
+    assert "-b" not in ci.TASKPOLICY_ARGS
 
 
 def test_mit_vorrang_ohne_taskpolicy_nur_nice(monkeypatch, tmp_path):

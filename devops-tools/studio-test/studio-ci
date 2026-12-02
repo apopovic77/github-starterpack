@@ -66,7 +66,11 @@ GESUND_PROBEN = [["/usr/bin/stat", "-f", "%N", "{CI}"], ["/sbin/mount"]]
 PS_U = ["/bin/ps", "-axo", "stat="]
 U_GRENZE = 5                                  # ab so vielen Prozessen im Zustand U gilt der Rechner als hängend
 RC_UNGESUND = 255                             # wie "nicht erreichbar": studio-test und Pipeline rechnen selbst
-TASKPOLICY = "/usr/sbin/taskpolicy"           # -b: Hintergrund-QoS, Jaschas Arbeit hat Vorrang
+TASKPOLICY = "/usr/sbin/taskpolicy"
+# -c utility: niedrigere QoS als Jaschas Arbeit, aber auf allen Kernen. Nicht -b (Hintergrund): Das legt die Läufe unter
+# macOS auf die Effizienzkerne und drosselt die Platte stark. Die Takt-Suite brauchte am 02.12. so über 30 min statt
+# 9 min (Takt 23, rc 124 bei 71–82 %).
+TASKPOLICY_ARGS = ["-c", "utility"]
 BREW_PATH = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 
@@ -119,8 +123,8 @@ def ungesund():
 
 
 def mit_vorrang(cmd):
-    """#4758 b: Läufe mit Hintergrund-QoS (CPU und Platte) und nice starten."""
-    vorne = [TASKPOLICY, "-b"] if os.path.exists(TASKPOLICY) else []
+    """#4758 b: Läufe mit Utility-QoS und nice starten, Jaschas Arbeit geht vor."""
+    vorne = [TASKPOLICY] + TASKPOLICY_ARGS if os.path.exists(TASKPOLICY) else []
     return vorne + ["/usr/bin/nice", "-n", str(NICE)] + cmd
 
 
