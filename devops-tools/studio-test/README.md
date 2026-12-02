@@ -159,8 +159,9 @@ auf. Dann baut studio-ci ohne Vorgabe und schreibt einen Hinweis in die Ausgabe.
 - **Rückweg:** die vorige `studio-ci` zurück an ihren Ort (Punkt 2 unten). Es gibt keine Daten.
   Zuletzt geprobt am 02.12.2026: zurück auf ab324258 um 11:26:03Z, `studio-ci ping` ok. Wieder vor auf
   d61b1676 um 11:26:03Z, `ping` ok. Die Sicherung liegt unter `/var/root/studio-ci.vor-4720-*`.
-- **Auf studio heute:** agentos-ci mit `STUDIO_CI_SPEICHER_GB=8`, agentos-release vorerst mit 16, bis die
-  Zeilen „Speicher höchstens“ der Release-Suite zeigen, wie viel sie braucht.
+- **Auf studio heute:** agentos-ci und agentos-release je mit `STUDIO_CI_SPEICHER_GB=8`.
+  - agentos-release lief bis 02.12.2026 16:02Z mit 16. Die Release-Suite brauchte höchstens 2,8, 3,1 und 3,1 GB (6 Teile).
+  - Sicherung des alten Schlüssels: `/var/root/agentos-release-authorized_keys.vor-4720c-*`.
 
 ### Pause am Kern (02.12.2026)
 
