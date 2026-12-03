@@ -59,6 +59,8 @@ def test_mac_rueckfall_ueber_agentos_schwer_nice_taskpolicy(welt, capsys):
                     "nice", "-n", "15", "taskpolicy", "-b", "timeout", "900",
                     "python3", "-m", "pytest", "-q", "tests/test_x.py"]
     assert kw["cwd"] == wd
+    tmpdir = Path(kw["env"]["TMPDIR"])
+    assert tmpdir.name.startswith("studio-test-lokal-") and not tmpdir.exists()  # eigenes TMPDIR, danach geräumt
     err = capsys.readouterr().err
     assert "läuft lokal (" in err and "agentos-schwer, nice, taskpolicy -b" in err
     assert "systemd" not in err and "arkserver" not in err

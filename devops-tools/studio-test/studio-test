@@ -394,7 +394,10 @@ def run_local_mac(root: Path, conf, extra, timeout):
     if conf["teile"] > 1:
         say(f"lokal ohne Aufteilen (statt {conf['teile']} Teile)")
     say(f"läuft {lokal_ort()}, gedrosselt ({'agentos-schwer, ' if pre else ''}nice, taskpolicy -b): {' '.join(cmd)}")
-    rc = subprocess.run(full, cwd=wd, env=env).returncode
+    # Eigenes TMPDIR je Lauf wie auf studio: Agenten-Panes haben oft keins, und TEST_CMD mancher Repos baut darauf
+    # (cloud-api: "$TMPDIR/daten"). Nach dem Lauf weg, damit /tmp auf mac nicht vollläuft.
+    with tempfile.TemporaryDirectory(prefix="studio-test-lokal-") as tmp:
+        rc = subprocess.run(full, cwd=wd, env={**env, "TMPDIR": tmp}).returncode
     if pre and rc == 75:
         say(f"agentos-schwer: Sperre nach {LOKAL_WARTEN_MIN} min noch belegt, nichts gestartet (rc 75, später erneut)")
     return rc
