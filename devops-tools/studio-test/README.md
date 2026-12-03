@@ -32,7 +32,7 @@ siehe unten), den nur der Runner erreicht. Dessen Exit-Code ist ein Pipeline-Erg
 ./devops test --detach                # Lauf-ID, nicht warten
 studio-test status <lauf-id>          # Stand
 studio-test log <lauf-id>             # volles Log
-studio-test --local                   # gleich auf arkserver, gedrosselt
+studio-test --local                   # gleich lokal, gedrosselt (arkserver: agent-tests.slice, mac: agentos-schwer)
 studio-test ping                      # studio erreichbar, Plätze belegt
 ```
 
@@ -192,6 +192,28 @@ Anlass: Am 02.12. hing auf studio das Dateisystem rechnerweit (auch `mount`, `to
   - `status` und `log` gehen weiter.
   - Freigeben: Datei löschen. Die Pause (siehe oben) geht der Sperre vor.
 - **Test:** `tests/test_studio_schutz_4758.py`, 17 Fälle.
+
+### Auf mac (#4942, 03.12.2026)
+
+Auch auf mac (Alex' Mac, 16 GB) schicken die Agenten ihre Tests mit `studio-test` nach studio. Anlass war mehrfaches
+Auslagern auf mac, wenn zwei Suiten gleichzeitig liefen.
+- **Verbindung:** eigener Schlüssel `~/.ssh/studio_ci_mac_ed25519` und ssh-Block `studio-ci` wie am Kern
+  (`localhost:3342` über den Hub, Benutzer `agentos-ci`). Auf studio hat der mac-Schlüssel eine eigene Zeile in
+  `authorized_keys`, mit demselben Zwangsbefehl und `from="127.0.0.1,::1"`. So lässt sich jeder Rechner einzeln sperren.
+- **Client:** `~/.local/bin/studio-test` (dieselbe Datei wie am Kern).
+- **Rückfall unter macOS** (rc 255, Sperre, `--local`): Es gibt kein systemd und kein ionice. Deshalb läuft der Rückfall so:
+  `agentos-schwer --name studio-test:<repo> --warten 30 -- nice -n 15 taskpolicy -b timeout <s> <befehl>`.
+  - `agentos-schwer` lässt höchstens einen schweren Job zugleich laufen (#3924). Ist die Sperre nach 30 min noch belegt,
+    startet nichts, und der Aufrufer bekommt rc 75 (später erneut).
+  - `taskpolicy -b` legt den Lauf auf Hintergrund-QoS, das drosselt CPU und I/O.
+  - Lokal wird nicht in Teile aufgeteilt.
+  - Fehlt `agentos-schwer`, nur `nice` und `taskpolicy` mit Hinweis.
+- **Pause und Sperre** liegen unter macOS in `~/Library/Application Support/arkturian/studio-test/`
+  (`studio-test.pause`, `studio-gesperrt`), weil es dort kein `/var/lib/agentos` gibt. Gesetzt werden sie wie am Kern.
+  Für eine Sperre von studio gilt also: am Kern und auf mac je die Datei anlegen.
+- **Grenze:** Die Paketstände der Produktion (`/var/lib/agentos/prod-pakete`) gibt es nur am Kern. Auf mac rechnet
+  studio-test ohne Vorgabe, mit Hinweis.
+- **Test:** `tests/test_studio_test_mac_4942.py`. Linux bleibt unverändert, das prüft ein eigener Fall.
 
 ### Was nie mitgeht
 
