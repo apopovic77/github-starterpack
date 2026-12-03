@@ -8,7 +8,7 @@
 
 Optionen:
     --detach        nicht warten, Lauf-ID ausgeben (lange Suiten, Codex)
-    --local         gleich auf arkserver, gedrosselt (agent-tests.slice)
+    --local         gleich lokal, gedrosselt (Linux: agent-tests.slice; macOS: agentos-schwer, taskpolicy -b)
     --timeout S     Zeitlimit in Sekunden (Vorgabe 1800, höchstens 1800)
     --cmd "…"       Testbefehl für diesen Lauf statt aus der Konfiguration
     --dir D         Unterordner für diesen Lauf (statt TEST_DIR)
@@ -45,9 +45,11 @@ Nie mitgeschickt: .git, node_modules, .venv/venv, .env*, *.key, *.pem, secrets/,
 import fnmatch
 import json
 import os
+import pwd
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -75,13 +77,24 @@ FALLBACK_RC = 75
 # 02.12.2026). Liegt die Datei vor, endet jeder Lauf sofort mit rc 75 (EX_TEMPFAIL, später erneut) und ihrem Text,
 # ohne Abgleich, ohne Rückfall auf arkserver und ohne --local. status, log und ping gehen weiter. Die Datei liegt in
 # einem für alle lesbaren Ordner; ist sie da, aber nicht lesbar, gilt der Lauf als pausiert.
-PAUSE_DATEI = Path("/var/lib/agentos/studio-test.pause")
+# #4942: Auf mac (macOS) gibt es kein /var/lib/agentos. Pause und Sperre liegen dort im Home des Benutzers, unter dem
+# die Agenten laufen (alex), damit sie ohne root gesetzt werden koennen.
+# Das Heim kommt aus der Benutzerdatenbank, nicht aus $HOME: Agenten mit eigenem HOME (etwa Gemini) und Testaufrufe
+# saehen sonst weder Pause noch Sperre noch agentos-schwer (Cloud-worker2, M1 zu #4942).
+HEIM = Path(pwd.getpwuid(os.getuid()).pw_dir)
+BETRIEB_DIR = (HEIM / "Library" / "Application Support" / "arkturian" / "studio-test"
+               if sys.platform == "darwin" else Path("/var/lib/agentos"))
+PAUSE_DATEI = BETRIEB_DIR / "studio-test.pause"
 PAUSE_RC = 75
 # #4758 c (Cloud ae955d7c): studio sperren, ohne die Läufe anzuhalten. Liegt die Datei vor, gilt studio als nicht
 # erreichbar: Läufe rechnen sofort gedrosselt auf arkserver (im strengen Modus bekommt der Aufrufer rc 255),
 # `ping` endet mit rc 255, also rechnet auch die Release-Suite (suite.yml) auf dem Runner. status und log gehen weiter.
-SPERR_DATEI = Path("/var/lib/agentos/studio-gesperrt")
+SPERR_DATEI = BETRIEB_DIR / "studio-gesperrt"
 SPERR_RC = 255
+# #4942: Rueckfall auf mac. Ein schwerer Job zugleich (agentos-schwer, #3924); ist die Sperre nach LOKAL_WARTEN_MIN
+# noch belegt, startet nichts und der Aufrufer bekommt 75 (spaeter erneut).
+SCHWER = Path(os.environ.get("STUDIO_TEST_SCHWER", str(HEIM / ".local" / "bin" / "agentos-schwer")))
+LOKAL_WARTEN_MIN = 30
 
 
 def say(msg):
@@ -336,11 +349,87 @@ def fallback(root: Path, conf, extra, timeout, rc, grund):
     if conf.get("streng"):
         say(f"{grund}, streng: kein Rückfall, rc={rc}")
         return rc
-    say(f"{grund}, Rückfall auf arkserver")
+    say(f"{grund}, Rückfall {lokal_ort()}")
     return run_local(root, conf, extra, timeout)
 
 
+def lokal_ort():
+    """Wo der Rueckfall rechnet: arkserver (Linux, wie bisher) oder lokal auf diesem Mac."""
+    if sys.platform == "darwin":
+        return f"lokal ({socket.gethostname().split('.')[0]})"
+    return "auf arkserver"
+
+
+def lokale_umgebung(wd: Path, conf, basis):
+    """Umgebung fuer den lokalen Lauf: venv bzw. node_modules/.bin des Repos vorn im PATH."""
+    env = dict(basis)
+    if conf["setup"] == "python":
+        for v in (".venv", "venv"):
+            if (wd / v / "bin" / "python").exists():
+                env["PATH"] = f"{wd / v / 'bin'}:" + env["PATH"]
+                env["VIRTUAL_ENV"] = str(wd / v)
+                break
+    elif conf["setup"] == "node":
+        env["PATH"] = f"{wd / 'node_modules' / '.bin'}:" + env["PATH"]
+    return env
+
+
+def python3_falls_noetig(full, cmd, env):
+    """Ohne venv heisst der Interpreter auf arkserver und mac oft nur python3."""
+    i = full.index(cmd[0], len(full) - len(cmd))
+    if full[i] == "python" and not shutil.which("python", path=env["PATH"]):
+        full[i] = "python3"
+    return full
+
+
+def run_local_mac(root: Path, conf, extra, timeout):
+    """Rueckfall auf mac (#4942): kein systemd, kein ionice. agentos-schwer laesst hoechstens einen schweren Job
+    zugleich laufen (#3924), nice und taskpolicy -b (Hintergrund-QoS) drosseln CPU und I/O. Ohne Aufteilen in Teile,
+    damit der Rueckfall den 16-GB-Rechner nicht mit mehreren Prozessen fuellt."""
+    wd = root / conf["sub"]
+    cmd = conf["cmd"] + extra
+    env = lokale_umgebung(wd, conf, os.environ)
+    if SCHWER.is_file() and os.access(SCHWER, os.X_OK):
+        pre = [str(SCHWER), "--name", f"studio-test:{repo_name(root)}", "--warten", str(LOKAL_WARTEN_MIN), "--"]
+    else:
+        say(f"{SCHWER} fehlt, nur nice und taskpolicy -b")
+        pre = []
+    # timeout gibt es auf mac nur ueber Homebrew; in einer ssh-Sitzung ohne /opt/homebrew/bin im PATH fehlt es (N1).
+    tbin = shutil.which("timeout", path=env["PATH"] + ":/opt/homebrew/bin") or shutil.which(
+        "gtimeout", path=env["PATH"] + ":/opt/homebrew/bin")
+    begrenzung = [tbin, str(timeout)] if tbin else []
+    if not tbin:
+        say("timeout nicht gefunden, das Zeitlimit setzt studio-test selbst (Prozessgruppe)")
+    full = python3_falls_noetig(pre + ["nice", "-n", "15", "taskpolicy", "-b"] + begrenzung + cmd, cmd, env)
+    if conf["teile"] > 1:
+        say(f"lokal ohne Aufteilen (statt {conf['teile']} Teile)")
+    say(f"läuft {lokal_ort()}, gedrosselt ({'agentos-schwer, ' if pre else ''}nice, taskpolicy -b): {' '.join(cmd)}")
+    # Eigenes TMPDIR je Lauf wie auf studio: Agenten-Panes haben oft keins, und TEST_CMD mancher Repos baut darauf
+    # (cloud-api: "$TMPDIR/daten"). Nach dem Lauf weg, damit /tmp auf mac nicht vollläuft.
+    with tempfile.TemporaryDirectory(prefix="studio-test-lokal-", ignore_cleanup_errors=True) as tmp:
+        if tbin:
+            rc = subprocess.run(full, cwd=wd, env={**env, "TMPDIR": tmp}).returncode
+        else:
+            p = subprocess.Popen(full, cwd=wd, env={**env, "TMPDIR": tmp}, start_new_session=True)
+            try:
+                rc = p.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, 15)
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(p.pid, 9)
+                    p.wait()
+                say(f"Zeitlimit {timeout} s überschritten, abgebrochen")
+                rc = 124
+    if pre and rc == 75:
+        say(f"agentos-schwer: Sperre nach {LOKAL_WARTEN_MIN} min noch belegt, nichts gestartet (rc 75, später erneut)")
+    return rc
+
+
 def run_local(root: Path, conf, extra, timeout):
+    if sys.platform == "darwin":
+        return run_local_mac(root, conf, extra, timeout)
     wd = root / conf["sub"]
     cmd = conf["cmd"] + extra
     say(f"läuft auf arkserver, gedrosselt (agent-tests.slice): {' '.join(cmd)}")
@@ -354,19 +443,8 @@ def run_local(root: Path, conf, extra, timeout):
     if not pre:
         say("systemd-run --user nicht verfügbar, nur nice/ionice")
     full = pre + ["nice", "-n", "15", "ionice", "-c3", "timeout", str(timeout)] + cmd
-    env = dict(penv)
-    if conf["setup"] == "python":
-        for v in (".venv", "venv"):
-            if (wd / v / "bin" / "python").exists():
-                env["PATH"] = f"{wd / v / 'bin'}:" + env["PATH"]
-                env["VIRTUAL_ENV"] = str(wd / v)
-                break
-    elif conf["setup"] == "node":
-        env["PATH"] = f"{wd / 'node_modules' / '.bin'}:" + env["PATH"]
-    # Auf arkserver heißt der Interpreter ohne venv nur python3.
-    i = full.index(cmd[0], len(full) - len(cmd))
-    if full[i] == "python" and not shutil.which("python", path=env["PATH"]):
-        full[i] = "python3"
+    env = lokale_umgebung(wd, conf, penv)
+    full = python3_falls_noetig(full, cmd, env)
     if conf["teile"] <= 1:
         return subprocess.run(full, cwd=wd, env=env).returncode
     # Aufgeteilt: je Teil ein Prozess mit eigenem TMPDIR, die Drosselung gilt für alle zusammen nicht,
