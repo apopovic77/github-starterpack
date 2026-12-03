@@ -137,6 +137,7 @@ def test_mac_ohne_timeout_begrenzt_selbst(welt, monkeypatch, capsys):
             gestartet.append((list(args), kw))
 
         def wait(self, timeout=None):
+            gestartet.append(("wait", timeout))
             return 0
 
     monkeypatch.setattr(st.subprocess, "Popen", P)
@@ -144,6 +145,14 @@ def test_mac_ohne_timeout_begrenzt_selbst(welt, monkeypatch, capsys):
     args, kw = gestartet[0]
     assert not any(Path(x).name in ("timeout", "gtimeout") for x in args) and kw["start_new_session"] is True
     assert "das Zeitlimit setzt studio-test selbst" in capsys.readouterr().err
+    assert ("wait", 60 + 30 * 60) in gestartet  # N3: Wartezeit von agentos-schwer zaehlt nicht ins Testlimit
+
+
+def test_quelltext_laeuft_unter_python_3_9():
+    """R1: Auf mac laeuft ohne pyenv /usr/bin/python3 3.9. Keine Schluesselwoerter, die es erst ab 3.10 gibt."""
+    text = (HIER / "studio-test").read_text()
+    for neu_ab_310 in ("ignore_cleanup_errors", "strict=True", "match ", "removeprefix(", "| None", "kw_only"):
+        assert neu_ab_310 not in text, neu_ab_310
 
 
 def test_pause_und_sperre_unter_linux_wie_bisher(monkeypatch):
