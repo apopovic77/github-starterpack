@@ -406,13 +406,19 @@ def run_local_mac(root: Path, conf, extra, timeout):
     say(f"läuft {lokal_ort()}, gedrosselt ({'agentos-schwer, ' if pre else ''}nice, taskpolicy -b): {' '.join(cmd)}")
     # Eigenes TMPDIR je Lauf wie auf studio: Agenten-Panes haben oft keins, und TEST_CMD mancher Repos baut darauf
     # (cloud-api: "$TMPDIR/daten"). Nach dem Lauf weg, damit /tmp auf mac nicht vollläuft.
-    with tempfile.TemporaryDirectory(prefix="studio-test-lokal-", ignore_cleanup_errors=True) as tmp:
+    # mkdtemp + rmtree statt TemporaryDirectory mit dem Schalter fuer Aufraeumfehler: den gibt es erst ab Python 3.10, auf mac
+    # laeuft ohne pyenv /usr/bin/python3 3.9 (ssh, launchd; Cloud-worker2, R1 zu #4942).
+    tmp = tempfile.mkdtemp(prefix="studio-test-lokal-")
+    try:
         if tbin:
             rc = subprocess.run(full, cwd=wd, env={**env, "TMPDIR": tmp}).returncode
         else:
+            # Ohne timeout-Programm laeuft die Wartezeit von agentos-schwer mit; die Grenze ist dann Testlimit plus
+            # hoechste Wartezeit, sonst kaeme rc 124 statt 75 (N3).
+            grenze = timeout + (LOKAL_WARTEN_MIN * 60 if pre else 0)
             p = subprocess.Popen(full, cwd=wd, env={**env, "TMPDIR": tmp}, start_new_session=True)
             try:
-                rc = p.wait(timeout=timeout)
+                rc = p.wait(timeout=grenze)
             except subprocess.TimeoutExpired:
                 os.killpg(p.pid, 15)
                 try:
@@ -420,8 +426,10 @@ def run_local_mac(root: Path, conf, extra, timeout):
                 except subprocess.TimeoutExpired:
                     os.killpg(p.pid, 9)
                     p.wait()
-                say(f"Zeitlimit {timeout} s überschritten, abgebrochen")
+                say(f"Zeitlimit {grenze} s überschritten, abgebrochen")
                 rc = 124
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     if pre and rc == 75:
         say(f"agentos-schwer: Sperre nach {LOKAL_WARTEN_MIN} min noch belegt, nichts gestartet (rc 75, später erneut)")
     return rc
