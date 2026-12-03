@@ -46,6 +46,7 @@ def welt(tmp_path, monkeypatch):
     monkeypatch.setattr(st.sys, "platform", "darwin")
     lauf = Lauf()
     monkeypatch.setattr(st.subprocess, "run", lauf)
+    monkeypatch.setattr(st.shutil, "which", lambda name, path=None: "/opt/homebrew/bin/timeout" if name == "timeout" else None)
     conf = {"sub": "", "setup": "none", "cmd": ["python3", "-m", "pytest", "-q"], "teile": 1}
     return wd, schwer, lauf, conf
 
@@ -56,7 +57,7 @@ def test_mac_rueckfall_ueber_agentos_schwer_nice_taskpolicy(welt, capsys):
     assert len(lauf.aufrufe) == 1
     args, kw = lauf.aufrufe[0]
     assert args == [str(schwer), "--name", "studio-test:cloud-api", "--warten", "30", "--",
-                    "nice", "-n", "15", "taskpolicy", "-b", "timeout", "900",
+                    "nice", "-n", "15", "taskpolicy", "-b", "/opt/homebrew/bin/timeout", "900",
                     "python3", "-m", "pytest", "-q", "tests/test_x.py"]
     assert kw["cwd"] == wd
     tmpdir = Path(kw["env"]["TMPDIR"])
@@ -71,7 +72,7 @@ def test_mac_ohne_agentos_schwer_nur_nice_taskpolicy(welt, capsys):
     schwer.unlink()
     assert st.run_local(wd, conf, [], 60) == 0
     args, _ = lauf.aufrufe[0]
-    assert args[:6] == ["nice", "-n", "15", "taskpolicy", "-b", "timeout"]
+    assert args[:6] == ["nice", "-n", "15", "taskpolicy", "-b", "/opt/homebrew/bin/timeout"]
     assert "fehlt, nur nice und taskpolicy -b" in capsys.readouterr().err
 
 
@@ -109,13 +110,40 @@ def test_linux_bleibt_bei_systemd_und_ionice(welt, monkeypatch):
     assert str(schwer) not in args
 
 
-def test_pause_und_sperre_unter_macos_im_home(tmp_path, monkeypatch):
+def test_pause_und_sperre_unter_macos_im_heim_aus_pwd(tmp_path, monkeypatch):
+    """M1: Das Heim kommt aus pwd, nicht aus $HOME; ein fremdes HOME aendert nichts."""
+    import pwd
     monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: type("P", (), {"pw_dir": str(tmp_path)})())
+    monkeypatch.setenv("HOME", str(tmp_path / "fremdes-home"))
+    monkeypatch.delenv("STUDIO_TEST_SCHWER", raising=False)
     m = _laden("studio_test_mac_4942_darwin")
     basis = tmp_path / "Library" / "Application Support" / "arkturian" / "studio-test"
     assert m.PAUSE_DATEI == basis / "studio-test.pause"
     assert m.SPERR_DATEI == basis / "studio-gesperrt"
+    assert m.SCHWER == tmp_path / ".local" / "bin" / "agentos-schwer"
+
+
+def test_mac_ohne_timeout_begrenzt_selbst(welt, monkeypatch, capsys):
+    """N1: Ohne timeout-Programm setzt studio-test das Zeitlimit selbst ueber die Prozessgruppe."""
+    wd, schwer, lauf, conf = welt
+    monkeypatch.setattr(st.shutil, "which", lambda name, path=None: None)
+    gestartet = []
+
+    class P:
+        pid = 4242
+
+        def __init__(self, args, **kw):
+            gestartet.append((list(args), kw))
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(st.subprocess, "Popen", P)
+    assert st.run_local(wd, conf, [], 60) == 0
+    args, kw = gestartet[0]
+    assert not any(Path(x).name in ("timeout", "gtimeout") for x in args) and kw["start_new_session"] is True
+    assert "das Zeitlimit setzt studio-test selbst" in capsys.readouterr().err
 
 
 def test_pause_und_sperre_unter_linux_wie_bisher(monkeypatch):
