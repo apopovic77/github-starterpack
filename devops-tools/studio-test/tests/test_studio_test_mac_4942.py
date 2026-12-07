@@ -44,6 +44,8 @@ def welt(tmp_path, monkeypatch):
     monkeypatch.setattr(st, "SCHWER", schwer)
     monkeypatch.setattr(st, "repo_name", lambda root: "cloud-api")
     monkeypatch.setattr(st.sys, "platform", "darwin")
+    # Fester Rechnername: Am Kern hiesse er „arkserver“, und genau das darf die mac-Ausgabe nicht enthalten (#5310).
+    monkeypatch.setattr(st.socket, "gethostname", lambda: "AP.local")
     lauf = Lauf()
     monkeypatch.setattr(st.subprocess, "run", lauf)
     monkeypatch.setattr(st.shutil, "which", lambda name, path=None: "/opt/homebrew/bin/timeout" if name == "timeout" else None)
