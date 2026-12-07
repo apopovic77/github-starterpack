@@ -117,6 +117,13 @@ Umgebung dann mit derselben Python-Version (falls auf studio vorhanden) und den 
 `pip -c`-Vorgabe. Braucht der Arbeitsstand neuere Pakete als Produktion, löst pip die Vorgabe nicht
 auf. Dann baut studio-ci ohne Vorgabe und schreibt einen Hinweis in die Ausgabe.
 
+- **Fassungen des Repos** (#5310): Liegt `constraints.txt` im Testordner neben den requirements (cloud-api:
+  `backend/constraints.txt`, #5282), installiert studio-ci jede Test-venv zusätzlich mit `-c` auf diese Datei,
+  wie die Deploys. Das gilt auch ohne Paketstände aus Produktion (Läufe von mac) und im Rückfall „ohne Vorgabe“:
+  Dann entfallen nur die Stände aus Produktion, die des Repos bleiben. Widersprechen sich beide, endet `--streng`
+  mit rc 3. Die Datei gehört zum Cache-Schlüssel, eine Änderung baut also neu. Die Kopie liegt in der venv als
+  `constraints-repo.txt`. Die Ausgabe sagt „constraints.txt des Repos: N Zeilen“. Repos ohne die Datei behalten
+  ihren Schlüssel und bauen ohne Vorgabe wie bisher.
 - `TEST_PROD_VENV=/pfad/zur/venv` (oder `--prod-venv`) nimmt eine bestimmte venv, `aus` schaltet den
   Abgleich ab.
 - **Testwerkzeuge** aus `requirements-test.txt`, `requirements-dev.txt` und `TEST_PIP` (dazu `pytest-xdist`)
@@ -212,7 +219,7 @@ Auslagern auf mac, wenn zwei Suiten gleichzeitig liefen.
   (`studio-test.pause`, `studio-gesperrt`), weil es dort kein `/var/lib/agentos` gibt. Gesetzt werden sie wie am Kern.
   Für eine Sperre von studio gilt also: am Kern und auf mac je die Datei anlegen.
 - **Grenze:** Die Paketstände der Produktion (`/var/lib/agentos/prod-pakete`) gibt es nur am Kern. Auf mac rechnet
-  studio-test ohne Vorgabe, mit Hinweis.
+  studio-test ohne Vorgabe aus Produktion, mit Hinweis. Die `constraints.txt` des Repos gilt trotzdem (#5310).
 - **Test:** `tests/test_studio_test_mac_4942.py`. Linux bleibt unverändert, das prüft ein eigener Fall.
 
 ### Was nie mitgeht

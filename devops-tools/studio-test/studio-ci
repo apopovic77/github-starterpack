@@ -266,6 +266,15 @@ def pkg_name(spec: str) -> str:
 
 
 TEST_REQ = ("requirements-test.txt", "requirements-dev.txt")
+# Fassungen des Repos (#5310): liegt sie neben den requirements, installiert jede Test-venv mit `-c`, wie die
+# Deploys (cloud-api #5282). Sie geht in den Cache-Schlüssel ein und gilt auch ohne Paketstände aus Produktion.
+REPO_CONSTRAINTS = "constraints.txt"
+
+
+def repo_constraints(workdir: Path):
+    """Inhalt der constraints.txt des Repos im Testordner, sonst None."""
+    p = workdir / REPO_CONSTRAINTS
+    return p.read_text(errors="replace") if p.is_file() else None
 
 
 def test_pins(workdir: Path, extra) -> set:
@@ -316,21 +325,27 @@ def prepare_python(workdir: Path, req_files, out, extra_pip=(), root: Path = Non
         if want and ver != want:
             log(out, f"streng: Python {want} wie in Produktion fehlt auf studio (hier {ver})")
             raise SystemExit(3)
-    key = f"py{ver}-" + hashlib.sha256((sha_files(workdir, present) + "|" + " ".join(extra) + "|"
-                                        + "\n".join(cons)).encode()).hexdigest()[:16]
+    repo_cons = repo_constraints(workdir)
+    if repo_cons is not None:
+        zeilen = [ln for ln in (x.split("#", 1)[0].strip() for x in repo_cons.splitlines()) if ln]
+        log(out, f"constraints.txt des Repos: {len(zeilen)} Zeilen, gilt für jede Installation")
+    # Fehlt die Datei, trägt sha_files nichts bei: Der Schlüssel bleibt für Repos ohne sie wie bisher.
+    key = f"py{ver}-" + hashlib.sha256((sha_files(workdir, present + [REPO_CONSTRAINTS]) + "|" + " ".join(extra)
+                                        + "|" + "\n".join(cons)).encode()).hexdigest()[:16]
     venv = CACHE / "venv" / key
     with Lock(CACHE / "venv" / f"{key}.lock"):
         if not (venv / ".fertig").exists():
             t0 = time.time()
             log(out, f"neue Python-Umgebung {key} (Python {ver}, {len(cons)} Versionen aus Produktion)")
-            ok = build_venv(py, venv, workdir, present, extra, cons, out)
+            ok = build_venv(py, venv, workdir, present, extra, cons, out, repo_cons)
             if not ok and cons and streng:
                 shutil.rmtree(venv, ignore_errors=True)
                 log(out, "streng: Die Versionen aus Produktion passen nicht zu diesem Stand, Abbruch")
                 raise SystemExit(3)
             if not ok and cons:
-                log(out, "Versionen aus Produktion passen nicht zu diesem Stand, baue ohne Vorgabe")
-                ok = build_venv(py, venv, workdir, present, extra, [], out)
+                log(out, "Versionen aus Produktion passen nicht zu diesem Stand, baue ohne Vorgabe"
+                         + (" (Fassungen des Repos gelten weiter)" if repo_cons is not None else ""))
+                ok = build_venv(py, venv, workdir, present, extra, [], out, repo_cons)
                 if ok:
                     (venv / ".ohne-abgleich").write_text("1")
             if not ok:
@@ -348,7 +363,7 @@ def prepare_python(workdir: Path, req_files, out, extra_pip=(), root: Path = Non
     return {"VIRTUAL_ENV": str(venv), "PATH": f"{venv}/bin:" + BREW_PATH}
 
 
-def build_venv(py, venv: Path, workdir: Path, present, extra, cons, out) -> bool:
+def build_venv(py, venv: Path, workdir: Path, present, extra, cons, out, repo_cons=None) -> bool:
     shutil.rmtree(venv, ignore_errors=True)
     subprocess.run([py, "-m", "venv", str(venv)], check=True)
     pip = [str(venv / "bin" / "python"), "-m", "pip", "install", "-q", "--disable-pip-version-check"]
@@ -357,6 +372,11 @@ def build_venv(py, venv: Path, workdir: Path, present, extra, cons, out) -> bool
         cfile = venv / "constraints.txt"
         cfile.write_text("\n".join(cons) + "\n")
         pip = pip + ["-c", str(cfile)]
+    if repo_cons is not None:
+        # Kopie in der venv: Sie zeigt später, womit gebaut wurde, und hängt nicht am Arbeitsbereich.
+        rfile = venv / "constraints-repo.txt"
+        rfile.write_text(repo_cons)
+        pip = pip + ["-c", str(rfile)]
     for r in present:
         rc = subprocess.run(pip + ["-r", str(workdir / r)], stdout=out, stderr=out).returncode
         if rc != 0:
