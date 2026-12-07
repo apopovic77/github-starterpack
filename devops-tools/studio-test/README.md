@@ -70,6 +70,8 @@ TEST_DATEIEN=tests/test_*.py
 - Für einen Lauf: `--teile N`. Steht unter den Testargumenten ein Pfad (`-- tests/test_x.py`), wird nicht
   aufgeteilt.
 - Beim Rückfall auf arkserver wird genauso aufgeteilt, die CPU-Quote je Teil entsprechend kleiner.
+- Auch ohne Aufteilen bekommt der Rückfall auf arkserver ein eigenes `TMPDIR` je Lauf (`studio-test-lokal-…`),
+  danach ist es wieder weg (#5396). Agenten-Panes haben oft keins, sonst würde aus `$TMPDIR/daten` `/daten`.
 - `pytest -n` (xdist) ist kein Ersatz: Bei cloud-api sammeln die Worker verschiedene Testlisten und
   brechen ab.
 

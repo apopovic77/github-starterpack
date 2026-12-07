@@ -454,7 +454,10 @@ def run_local(root: Path, conf, extra, timeout):
     env = lokale_umgebung(wd, conf, penv)
     full = python3_falls_noetig(full, cmd, env)
     if conf["teile"] <= 1:
-        return subprocess.run(full, cwd=wd, env=env).returncode
+        # Eigenes TMPDIR je Lauf wie unter macOS und im aufgeteilten Zweig (#5396): Agenten-Panes haben oft keins,
+        # und TEST_CMD mancher Repos baut darauf (cloud-api: "$TMPDIR/daten", sonst "/daten"). Danach wieder weg.
+        with tempfile.TemporaryDirectory(prefix="studio-test-lokal-") as tmp:
+            return subprocess.run(full, cwd=wd, env={**env, "TMPDIR": tmp}).returncode
     # Aufgeteilt: je Teil ein Prozess mit eigenem TMPDIR, die Drosselung gilt für alle zusammen nicht,
     # deshalb je Teil ein eigener Scope mit anteiliger Quote.
     parts = split_files(wd, conf["dateien"], conf["teile"], conf["ohne"])
