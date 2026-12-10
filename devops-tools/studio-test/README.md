@@ -172,6 +172,12 @@ auf. Dann baut studio-ci ohne Vorgabe und schreibt einen Hinweis in die Ausgabe.
   - agentos-release lief bis 02.12.2026 16:02Z mit 16. Die Release-Suite brauchte höchstens 2,8, 3,1 und 3,1 GB (6 Teile).
   - Sicherung des alten Schlüssels: `/var/root/agentos-release-authorized_keys.vor-4720c-*`.
 
+### Nicht als root (#6012, 10.12.2026)
+
+`studio-test` bricht als root (effektive UID 0) sofort ab: rc 1, Meldung „läuft nicht als root (#6012)“. Das gilt für jeden Weg, also `--local`, den Rückfall auf arkserver bzw. mac, studio und `status`/`log`/`ping`. Es gibt keinen Schalter zum Umgehen.
+
+Anlass: Am 10.12. lief die cloud-api-Suite per `studio-test --local` als root am Kern. Ein `rm -f /dev/null` in einem Test löschte das Gerät, Agenten, git und Forgejo waren gestört (#6001). Als normaler Benutzer scheitert so ein `rm` folgenlos. Aufrufen deshalb immer als alex bzw. als Agent, nie unter `sudo` oder in einer root-Sitzung.
+
 ### Pause am Kern (02.12.2026)
 
 Der Betrieb kann alle `studio-test`-Läufe am Kern anhalten, etwa bei hoher Last oder während einer Release-Suite.
