@@ -91,6 +91,9 @@ PAUSE_RC = 75
 # `ping` endet mit rc 255, also rechnet auch die Release-Suite (suite.yml) auf dem Runner. status und log gehen weiter.
 SPERR_DATEI = BETRIEB_DIR / "studio-gesperrt"
 SPERR_RC = 255
+# #6012 (#6001): Als root liefe die Testsuite als root. Ein `rm -f /dev/null` in einem Test löscht dann das Gerät am Kern
+# (10.12.2026, zweimal). studio-test bricht deshalb als root ab, bevor irgendetwas läuft, auf jedem Weg.
+ROOT_RC = 1
 # #4942: Rueckfall auf mac. Ein schwerer Job zugleich (agentos-schwer, #3924); ist die Sperre nach LOKAL_WARTEN_MIN
 # noch belegt, startet nichts und der Aufrufer bekommt 75 (spaeter erneut).
 SCHWER = Path(os.environ.get("STUDIO_TEST_SCHWER", str(HEIM / ".local" / "bin" / "agentos-schwer")))
@@ -509,6 +512,9 @@ def gesperrt():
 
 
 def main():
+    if os.geteuid() == 0:
+        say("läuft nicht als root (#6012). Bitte als normaler Benutzer starten, etwa als alex.")
+        return ROOT_RC
     argv = sys.argv[1:]
     if argv and argv[0] == "ping" and gesperrt() is not None:
         say(f"studio gesperrt: {gesperrt()}")
