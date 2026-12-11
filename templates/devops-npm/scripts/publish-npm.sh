@@ -7,7 +7,9 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m'
 
-REPO_ROOT="{{REPO_ROOT}}"
+# Repo-Root aus dem Ort dieses Skripts, wie die übrigen Skripte in .devops/scripts (#6135).
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/../.." && pwd -P)"
 BUILD_COMMAND="{{BUILD_COMMAND}}"
 
 usage() {
