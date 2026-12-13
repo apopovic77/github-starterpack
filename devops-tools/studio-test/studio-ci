@@ -43,6 +43,14 @@ SLOTS = CI / "slots"
 MAX_SLOTS = int(os.environ.get("STUDIO_CI_SLOTS", "3"))
 NICE = int(os.environ.get("STUDIO_CI_NICE", "10"))
 MAX_TIMEOUT = 30 * 60
+# #6518: Vorrang der Takt-Suite. Jeder Benutzer hat eigene Plaetze (~/ci/slots), die Takt-Suite (eigener Benutzer)
+# und die Entwicklungslaeufe wissen sonst nichts voneinander. Waehrend eines Laufs mit Rolle `takt` (Datei ~/ci/rolle,
+# nur der Benutzer selbst schreibt sein Heim) haelt der Lauf eine geteilte Sperre auf VORRANG_DATEI. Ein neuer
+# Entwicklungslauf prueft sie mit einer exklusiven Probe: Ist sie gehalten, startet er nicht (rc 75), und der Client
+# rechnet wie bei vollen Plaetzen auf arkserver. Laufende Entwicklungslaeufe laufen zu Ende. Halten kann ein
+# Entwicklungslauf die Takt-Suite nicht: Sie nimmt die geteilte Sperre ohne zu warten und laeuft auch ohne sie.
+VORRANG_DATEI = Path(os.environ.get("STUDIO_CI_VORRANG", "/Users/Shared/agentos-ci/takt.lock"))
+RC_VORRANG = 75
 # Speichergrenze je Lauf (#4720): RSS aller Prozesse des Laufs zusammen. Am 26.11. und 02.12.2026 wuchs je ein
 # Lauf auf über 19 GB, auf einem Rechner, den wir mit P3 teilen.
 SPEICHER_GB_VORGABE = 8.0
@@ -697,6 +705,42 @@ class SpeicherWaechter:
 
 # --------------------------------------------------------------------------- Slots
 
+def rolle() -> str:
+    """`takt` fuer den Benutzer der Takt-Suite (STUDIO_CI_ROLLE aus dem Zwangsbefehl), sonst `entwicklung`."""
+    return "takt" if os.environ.get("STUDIO_CI_ROLLE", "") == "takt" else "entwicklung"
+
+
+def vorrang_nehmen(out):
+    """Takt-Suite: geteilte Sperre auf VORRANG_DATEI halten (Rueckgabe: offene Datei oder None). Gelingt das nicht,
+    laeuft die Suite trotzdem, nur ohne Vorrang, und sagt es im Protokoll."""
+    try:
+        # Ohne O_CREAT: Die Datei legt die Einrichtung an (README), Besitzer agentos-release, 0644.
+        fh = os.fdopen(os.open(VORRANG_DATEI, os.O_WRONLY | os.O_APPEND), "a")
+        fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return fh
+    except (OSError, BlockingIOError) as e:
+        log(out, f"Vorrang der Takt-Suite nicht gesetzt ({type(e).__name__}: {VORRANG_DATEI}), Lauf geht weiter")
+        return None
+
+
+def takt_laeuft() -> bool:
+    """Entwicklungslauf: haelt gerade eine Takt-Suite die geteilte Sperre? Eine fehlende Datei heisst nein."""
+    try:
+        fh = open(VORRANG_DATEI, "r")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        fh.close()
+
+
 def take_slot(out, wait_max):
     t0 = time.time()
     announced = False
@@ -865,6 +909,13 @@ def _teile_abwarten(run_id, procs, t0, timeout, out, waechter):
 
 
 def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out, teile=1):
+    vorrang_fh = None
+    if rolle() == "takt":
+        vorrang_fh = vorrang_nehmen(out)
+    elif takt_laeuft():
+        log(out, "Takt-Suite laeuft auf studio, Entwicklungslaeufe warten bis zu ihrem Ende (#6518); "
+                 "der Client rechnet diesen Lauf auf arkserver")
+        sys.exit(RC_VORRANG)
     slot_fh, slot, waited = take_slot(out, wait_max)
     rc = 1
     # Eigenes TMPDIR je Lauf: Parallele Läufe teilen sich sonst z. B. $TMPDIR/daten (cloud-api).
@@ -930,6 +981,8 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
         rc = e.code if isinstance(e.code, int) else 1
     finally:
         slot_fh.close()
+        if vorrang_fh is not None:
+            vorrang_fh.close()                          # gibt den Vorrang frei (#6518)
         shutil.rmtree(run_tmp, ignore_errors=True)
         meta.update({"status": "fertig", "rc": rc, "ende": time.time()})
         (RUNS / f"{run_id}.json").write_text(json.dumps(meta))

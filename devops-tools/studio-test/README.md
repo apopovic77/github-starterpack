@@ -172,6 +172,16 @@ auf. Dann baut studio-ci ohne Vorgabe und schreibt einen Hinweis in die Ausgabe.
   - agentos-release lief bis 02.12.2026 16:02Z mit 16. Die Release-Suite brauchte höchstens 2,8, 3,1 und 3,1 GB (6 Teile).
   - Sicherung des alten Schlüssels: `/var/root/agentos-release-authorized_keys.vor-4720c-*`.
 
+### Vorrang der Takt-Suite (#6518, 13.12.2026)
+
+Jeder Benutzer hat eigene Plätze. Ohne Abstimmung verdrängten Entwicklungsläufe (`agentos-ci`) die Takt-Suite (`agentos-release`), Teile liefen in die Grenze von 1800 s.
+- Ein Lauf mit `STUDIO_CI_ROLLE=takt` hält eine geteilte Sperre auf `/Users/Shared/agentos-ci/takt.lock` (`STUDIO_CI_VORRANG`). Ein neuer Entwicklungslauf prüft sie vorher: Ist sie gehalten, endet er mit rc 75 und „Takt-Suite laeuft auf studio …“, und der Client rechnet ihn wie bei vollen Plätzen auf arkserver. Laufende Entwicklungsläufe laufen zu Ende.
+- Die Rolle setzt nur der Zwangsbefehl in der root-eigenen `authorized_keys` von agentos-release: `command="STUDIO_CI_ROLLE=takt STUDIO_CI_SPEICHER_GB=8 /Users/agentos-ci/bin/studio-ci gate",…`.
+- Aufhalten kann ein Entwicklungslauf die Suite nicht: Sie nimmt die Sperre ohne zu warten und läuft notfalls ohne Vorrang weiter (Hinweis „Vorrang der Takt-Suite nicht gesetzt“).
+- **Einrichten:** `install -d -o root -g wheel -m 0755 /Users/Shared/agentos-ci` und `install -o agentos-release -g staff -m 0644 /dev/null /Users/Shared/agentos-ci/takt.lock`, dann den Zwangsbefehl von agentos-release um `STUDIO_CI_ROLLE=takt` ergänzen.
+- **Rückweg:** `STUDIO_CI_ROLLE=takt` aus dem Zwangsbefehl nehmen; ohne gehaltene Sperre ändert sich nichts.
+- Tests: `tests/test_studio_ci_vorrang_6518.py`.
+
 ### Nicht als root (#6012, 10.12.2026)
 
 `studio-test` bricht als root (effektive UID 0) sofort ab: rc 1, Meldung „läuft nicht als root (#6012)“. Das gilt für jeden Weg, also `--local`, den Rückfall auf arkserver bzw. mac, studio und `status`/`log`/`ping`. Es gibt keinen Schalter zum Umgehen.
