@@ -180,6 +180,8 @@ Jeder Benutzer hat eigene Plätze. Ohne Abstimmung verdrängten Entwicklungsläu
 - Aufhalten kann ein Entwicklungslauf die Suite nicht: Sie nimmt die Sperre ohne zu warten und läuft notfalls ohne Vorrang weiter (Hinweis „Vorrang der Takt-Suite nicht gesetzt“).
 - **Einrichten:** `install -d -o root -g wheel -m 0755 /Users/Shared/agentos-ci` und `install -o agentos-release -g staff -m 0644 /dev/null /Users/Shared/agentos-ci/takt.lock`, dann den Zwangsbefehl von agentos-release um `STUDIO_CI_ROLLE=takt` ergänzen.
 - **Rückweg:** `STUDIO_CI_ROLLE=takt` aus dem Zwangsbefehl nehmen; ohne gehaltene Sperre ändert sich nichts.
+- **Auf studio seit 13.12.2026 15:16Z** (Gate 1ef5bc7c, Sicherungen `/var/root/studio-ci.vor-6518-20261213T151649Z` und `/var/root/agentos-release-authorized_keys.vor-6518-20261213T151649Z`). Rückweg des Gates zuletzt geprobt am 13.12.2026: zurück auf afdd786a um 15:17:01Z, `ping` ok; wieder vor auf 1ef5bc7c um 15:17:03Z, `ping` ok.
+- **Live-Probe 13.12.2026:** Sperre als agentos-release gehalten. Entwicklungslauf ohne `--detach`: Grund, Rückfall auf arkserver, rc 0. Mit `--detach`: Grund, rc 75. Ohne Sperre lief derselbe Lauf auf studio.
 - Tests: `tests/test_studio_ci_vorrang_6518.py`.
 
 ### Nicht als root (#6012, 10.12.2026)
