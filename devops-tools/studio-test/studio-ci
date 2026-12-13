@@ -51,6 +51,8 @@ MAX_TIMEOUT = 30 * 60
 # Entwicklungslauf die Takt-Suite nicht: Sie nimmt die geteilte Sperre ohne zu warten und laeuft auch ohne sie.
 VORRANG_DATEI = Path(os.environ.get("STUDIO_CI_VORRANG", "/Users/Shared/agentos-ci/takt.lock"))
 RC_VORRANG = 75
+TAKT_GRUND = ("Takt-Suite laeuft auf studio, Entwicklungslaeufe warten bis zu ihrem Ende (#6518); "
+              "der Client rechnet diesen Lauf auf arkserver")
 # Speichergrenze je Lauf (#4720): RSS aller Prozesse des Laufs zusammen. Am 26.11. und 02.12.2026 wuchs je ein
 # Lauf auf über 19 GB, auf einem Rechner, den wir mit P3 teilen.
 SPEICHER_GB_VORGABE = 8.0
@@ -741,14 +743,23 @@ def takt_laeuft() -> bool:
         fh.close()
 
 
-def take_slot(out, wait_max):
+def take_slot(out, wait_max, takt_beachten=False):
+    """Freien Platz nehmen. Mit takt_beachten (Entwicklungslauf) endet das Warten mit rc 75, sobald eine Takt-Suite
+    laeuft, auch wenn sie erst waehrend des Wartens beginnt (#6518)."""
     t0 = time.time()
     announced = False
     while True:
+        if takt_beachten and takt_laeuft():
+            log(out, TAKT_GRUND)
+            sys.exit(RC_VORRANG)
         for i in range(1, MAX_SLOTS + 1):
             fh = open(SLOTS / f"{i}.lock", "w")
             try:
                 fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if takt_beachten and takt_laeuft():   # Suite kam zwischen Pruefung und Platz
+                    fh.close()
+                    log(out, TAKT_GRUND)
+                    sys.exit(RC_VORRANG)
                 return fh, i, time.time() - t0
             except BlockingIOError:
                 fh.close()
@@ -787,6 +798,8 @@ def cmd_run(args, from_gate):
     workdir = (root / sub).resolve()
     if not str(workdir).startswith(str(root.resolve())) or not workdir.is_dir():
         die(f"run: Ordner {sub} fehlt im Arbeitsbereich")
+    if rolle() != "takt" and takt_laeuft():
+        die(TAKT_GRUND, RC_VORRANG)                     # vor Lauf-ID und Fork: auch --detach bekommt rc 75 (#6518)
     run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     meta = {"id": run_id, "ws": ws, "sub": sub, "cmd": command, "teile": teile, "start": time.time(),
             "status": "läuft"}
@@ -909,14 +922,17 @@ def _teile_abwarten(run_id, procs, t0, timeout, out, waechter):
 
 
 def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out, teile=1):
-    vorrang_fh = None
-    if rolle() == "takt":
-        vorrang_fh = vorrang_nehmen(out)
-    elif takt_laeuft():
-        log(out, "Takt-Suite laeuft auf studio, Entwicklungslaeufe warten bis zu ihrem Ende (#6518); "
-                 "der Client rechnet diesen Lauf auf arkserver")
-        sys.exit(RC_VORRANG)
-    slot_fh, slot, waited = take_slot(out, wait_max)
+    takt = rolle() == "takt"
+    vorrang_fh = vorrang_nehmen(out) if takt else None
+    try:
+        slot_fh, slot, waited = take_slot(out, wait_max, takt_beachten=not takt)
+    except SystemExit as e:
+        # Kein Platz oder Takt-Suite: Der Lauf hat nie begonnen. Status nicht auf „läuft“ stehen lassen (#6518).
+        if vorrang_fh is not None:
+            vorrang_fh.close()
+        meta.update({"status": "abgewiesen", "rc": e.code if isinstance(e.code, int) else 1, "ende": time.time()})
+        (RUNS / f"{run_id}.json").write_text(json.dumps(meta))
+        raise
     rc = 1
     # Eigenes TMPDIR je Lauf: Parallele Läufe teilen sich sonst z. B. $TMPDIR/daten (cloud-api).
     run_tmp = CI / "tmp" / run_id

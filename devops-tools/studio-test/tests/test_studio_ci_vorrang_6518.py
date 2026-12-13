@@ -9,6 +9,9 @@ import fcntl
 import importlib.machinery
 import importlib.util
 import io
+import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -27,8 +30,19 @@ def _laden():
 @pytest.fixture
 def ci(tmp_path, monkeypatch):
     m = _laden()
+    home = tmp_path / "home"
+    for name, pfad in {"HOME": home, "CI": home / "ci", "WS": home / "ci" / "ws", "CACHE": home / "ci" / "cache",
+                       "RUNS": home / "ci" / "runs", "SLOTS": home / "ci" / "slots"}.items():
+        monkeypatch.setattr(m, name, pfad)
+    m.ensure_dirs()
     monkeypatch.setattr(m, "VORRANG_DATEI", tmp_path / "geteilt" / "takt.lock")
+    monkeypatch.setattr(m, "MAX_SLOTS", 1)
     monkeypatch.delenv("STUDIO_CI_ROLLE", raising=False)
+
+    def kein_lauf(*_a, **_k):                           # nach dem Platz: nichts rechnen
+        raise RuntimeError("platz")
+
+    monkeypatch.setattr(m, "Lock", kein_lauf)
     return m
 
 
@@ -43,23 +57,30 @@ def _halten(ci, art):
     return fh
 
 
-def _execute(ci, monkeypatch):
-    """execute bis zum Platz; der Platz selbst bricht ab, damit nichts gerechnet wird."""
-    aufgerufen = []
+def _platz_belegen(ci):
+    fh = open(ci.SLOTS / "1.lock", "w")
+    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fh
 
-    def platz(out, wait_max):
-        aufgerufen.append(True)
-        raise RuntimeError("platz")
 
-    monkeypatch.setattr(ci, "take_slot", platz)
+RUN_ID = "20261213-150000-abcdef"
+
+
+def _execute(ci, monkeypatch, wait_max=60):
+    """execute bis zum Platz. Rueckgabe (rc, Platz bekommen, Ausgabe); rc None heisst: Lauf haette begonnen."""
     out = io.StringIO()
+    meta = {"id": RUN_ID, "status": "läuft"}
     try:
-        ci.execute("20261213-150000-abcdef", {}, Path("/x/r"), Path("/x/w"), "python", ["true"], 60, 60, out)
+        ci.execute(RUN_ID, meta, Path("/x/r"), Path("/x/w"), "python", ["true"], 60, wait_max, out)
     except SystemExit as e:
-        return e.code, aufgerufen, out.getvalue()
+        return e.code, False, out.getvalue()
     except RuntimeError:
-        return None, aufgerufen, out.getvalue()
-    return 0, aufgerufen, out.getvalue()
+        return None, True, out.getvalue()
+    return 0, True, out.getvalue()
+
+
+def _status(ci):
+    return json.loads((ci.RUNS / f"{RUN_ID}.json").read_text())
 
 
 def test_rolle_vorgabe_und_takt(ci, monkeypatch):
@@ -72,7 +93,7 @@ def test_rolle_vorgabe_und_takt(ci, monkeypatch):
 
 def test_ohne_takt_startet_ein_entwicklungslauf(ci, monkeypatch):
     rc, platz, _ = _execute(ci, monkeypatch)
-    assert rc is None and platz == [True]
+    assert rc is None and platz is True
 
 
 def test_waehrend_takt_wartet_ein_entwicklungslauf_mit_grund(ci, monkeypatch):
@@ -81,7 +102,7 @@ def test_waehrend_takt_wartet_ein_entwicklungslauf_mit_grund(ci, monkeypatch):
         rc, platz, aus = _execute(ci, monkeypatch)
     finally:
         fh.close()
-    assert rc == 75 and platz == []
+    assert rc == 75 and platz is False
     assert "Takt-Suite laeuft" in aus and "arkserver" in aus
 
 
@@ -90,7 +111,7 @@ def test_nach_dem_takt_wieder_frei(ci, monkeypatch):
     fh.close()
     assert ci.takt_laeuft() is False
     rc, platz, _ = _execute(ci, monkeypatch)
-    assert rc is None and platz == [True]
+    assert rc is None and platz is True
 
 
 def test_takt_nimmt_vorrang_und_sperrt_neue_entwicklungslaeufe(ci, monkeypatch):
@@ -112,7 +133,7 @@ def test_takt_laesst_sich_nicht_aufhalten(ci, monkeypatch):
         rc, platz, aus = _execute(ci, monkeypatch)
     finally:
         fremd.close()
-    assert rc is None and platz == [True]
+    assert rc is None and platz is True
     assert "Vorrang der Takt-Suite nicht gesetzt" in aus
 
 
@@ -131,4 +152,73 @@ def test_ohne_datei_laeuft_die_takt_suite_ohne_vorrang(ci, monkeypatch):
     """Fehlt die Datei (Einrichtung nicht gelaufen), legt das Gate sie nicht an und laeuft mit Hinweis weiter."""
     _rolle(monkeypatch, "takt")
     rc, platz, aus = _execute(ci, monkeypatch)
-    assert rc is None and platz == [True] and "nicht gesetzt" in aus
+    assert rc is None and platz is True and "nicht gesetzt" in aus
+
+
+def test_wartender_lauf_endet_wenn_der_takt_beginnt(ci, monkeypatch):
+    """ReviewCodex 28891: Ein Lauf, der auf einen Platz wartet, beginnt nicht mehr, wenn waehrend des Wartens
+    die Takt-Suite startet."""
+    belegt = _platz_belegen(ci)
+    ergebnis = {}
+    t = threading.Thread(target=lambda: ergebnis.update(r=_execute(ci, monkeypatch, wait_max=60)))
+    t.start()
+    time.sleep(0.5)
+    takt = _halten(ci, fcntl.LOCK_SH)
+    belegt.close()                                      # Platz wird frei, der Takt laeuft aber schon
+    t.join(10)
+    takt.close()
+    assert not t.is_alive()
+    rc, platz, aus = ergebnis["r"]
+    assert rc == 75 and platz is False and "Takt-Suite laeuft" in aus
+    assert _status(ci)["status"] == "abgewiesen" and _status(ci)["rc"] == 75
+
+
+def test_takt_zwischen_pruefung_und_platz(ci, monkeypatch):
+    antworten = iter([False, True])
+    monkeypatch.setattr(ci, "takt_laeuft", lambda: next(antworten))
+    rc, platz, aus = _execute(ci, monkeypatch)
+    assert rc == 75 and platz is False and "Takt-Suite laeuft" in aus
+    frei = open(ci.SLOTS / "1.lock", "w")               # der Platz ist wieder frei
+    fcntl.flock(frei, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    frei.close()
+
+
+def test_volle_plaetze_setzen_status_abgewiesen(ci, monkeypatch):
+    belegt = _platz_belegen(ci)
+    try:
+        rc, platz, _ = _execute(ci, monkeypatch, wait_max=0)
+    finally:
+        belegt.close()
+    assert rc == 75 and platz is False
+    assert _status(ci)["status"] == "abgewiesen"
+
+
+@pytest.mark.parametrize("detach", ["0", "1"])
+def test_run_weist_vor_lauf_id_und_fork_ab(ci, monkeypatch, capsys, detach):
+    """ReviewCodex 28891: Auch --detach bekommt rc 75 mit Grund statt rc 0 und einer Lauf-ID."""
+    (ci.WS / "repo").mkdir(parents=True)
+
+    def kein_fork():
+        raise AssertionError("fork trotz Takt")
+
+    monkeypatch.setattr(ci.os, "fork", kein_fork)
+    takt = _halten(ci, fcntl.LOCK_SH)
+    try:
+        with pytest.raises(SystemExit) as e:
+            ci.cmd_run(["repo", ".", "none", "60", "60", detach, "--", "true"], from_gate=True)
+    finally:
+        takt.close()
+    assert e.value.code == 75
+    aus = capsys.readouterr()
+    assert "Takt-Suite laeuft" in aus.err and aus.out == ""
+    assert list(ci.RUNS.glob("*.json")) == []
+
+
+def test_takt_lauf_wird_nicht_abgewiesen(ci, monkeypatch):
+    _rolle(monkeypatch, "takt")
+    takt = _halten(ci, fcntl.LOCK_SH)                   # ein anderer Teil der Suite laeuft schon
+    try:
+        rc, platz, _ = _execute(ci, monkeypatch)
+    finally:
+        takt.close()
+    assert rc is None and platz is True
