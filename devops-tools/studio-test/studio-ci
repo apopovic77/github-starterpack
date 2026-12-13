@@ -51,8 +51,8 @@ MAX_TIMEOUT = 30 * 60
 # Entwicklungslauf die Takt-Suite nicht: Sie nimmt die geteilte Sperre ohne zu warten und laeuft auch ohne sie.
 VORRANG_DATEI = Path(os.environ.get("STUDIO_CI_VORRANG", "/Users/Shared/agentos-ci/takt.lock"))
 RC_VORRANG = 75
-TAKT_GRUND = ("Takt-Suite laeuft auf studio, Entwicklungslaeufe warten bis zu ihrem Ende (#6518); "
-              "der Client rechnet diesen Lauf auf arkserver")
+TAKT_GRUND = ("Takt-Suite laeuft auf studio, Entwicklungslaeufe warten bis zu ihrem Ende (#6518). Lauf nicht "
+              "begonnen (rc 75): ohne --detach rechnet der Client ihn auf arkserver, mit --detach spaeter erneut starten")
 # Speichergrenze je Lauf (#4720): RSS aller Prozesse des Laufs zusammen. Am 26.11. und 02.12.2026 wuchs je ein
 # Lauf auf über 19 GB, auf einem Rechner, den wir mit P3 teilen.
 SPEICHER_GB_VORGABE = 8.0
@@ -934,10 +934,15 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
         (RUNS / f"{run_id}.json").write_text(json.dumps(meta))
         raise
     rc = 1
+    abgewiesen = False
     # Eigenes TMPDIR je Lauf: Parallele Läufe teilen sich sonst z. B. $TMPDIR/daten (cloud-api).
     run_tmp = CI / "tmp" / run_id
     try:
         with Lock(root.parent / f"{root.name}.lock"):
+            if not takt and takt_laeuft():              # Takt begann waehrend des Wartens auf den Arbeitsbereich
+                abgewiesen = True
+                log(out, TAKT_GRUND)
+                raise SystemExit(RC_VORRANG)
             log(out, f"Lauf {run_id} · Platz {slot}/{MAX_SLOTS} · wartete {waited:.0f} s")
             env = {"HOME": str(HOME), "LANG": "en_US.UTF-8", "CI": "1", "STUDIO_CI": "1",
                    "TMPDIR": str(run_tmp), "PATH": BREW_PATH}
@@ -1000,7 +1005,7 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
         if vorrang_fh is not None:
             vorrang_fh.close()                          # gibt den Vorrang frei (#6518)
         shutil.rmtree(run_tmp, ignore_errors=True)
-        meta.update({"status": "fertig", "rc": rc, "ende": time.time()})
+        meta.update({"status": "abgewiesen" if abgewiesen else "fertig", "rc": rc, "ende": time.time()})
         (RUNS / f"{run_id}.json").write_text(json.dumps(meta))
     return rc
 

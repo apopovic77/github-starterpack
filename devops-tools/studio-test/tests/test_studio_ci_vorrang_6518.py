@@ -222,3 +222,35 @@ def test_takt_lauf_wird_nicht_abgewiesen(ci, monkeypatch):
     finally:
         takt.close()
     assert rc is None and platz is True
+
+
+def test_takt_beginnt_waehrend_der_arbeitsbereich_sperre(ci, monkeypatch):
+    """ReviewCodex 28894: Beginnt der Takt, waehrend der Lauf auf die Sperre seines Arbeitsbereichs wartet, laeuft
+    kein Setup an. Der Lauf endet mit 75 und steht als abgewiesen."""
+    gehalten = []
+
+    class SperreMitTakt:
+        def __init__(self, _pfad):
+            pass
+
+        def __enter__(self):
+            gehalten.append(_halten(ci, fcntl.LOCK_SH))  # Takt startet genau jetzt
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    setup = []
+    monkeypatch.setattr(ci, "Lock", SperreMitTakt)
+    monkeypatch.setattr(ci, "repo_conf", lambda root: setup.append(root) or {})
+    monkeypatch.setattr(ci, "prepare_python", lambda *a, **k: setup.append("python") or {})
+    out = io.StringIO()
+    try:
+        rc = ci.execute(RUN_ID, {"id": RUN_ID, "status": "läuft"}, Path("/x/r"), Path("/x/w"), "python", ["true"],
+                        60, 60, out)
+    finally:
+        for fh in gehalten:
+            fh.close()
+    assert rc == 75 and setup == []
+    assert "Takt-Suite laeuft" in out.getvalue() and "--detach" in out.getvalue()
+    assert _status(ci)["status"] == "abgewiesen" and _status(ci)["rc"] == 75
