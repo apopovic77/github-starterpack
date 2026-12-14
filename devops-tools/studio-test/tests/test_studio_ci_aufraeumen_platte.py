@@ -3,9 +3,11 @@
 Am echten Skript, mit einem privaten Heim je Test. Arbeitsbereiche und Läufe gehen nach 3 Tagen ohne Nutzung, die
 Nutzung steht als Marke außerhalb des Arbeitsbereichs, und über der Obergrenze gehen die am längsten ungenutzten.
 """
+import fcntl
 import importlib.machinery
 import importlib.util
 import os
+import shutil
 import time
 from pathlib import Path
 
@@ -51,7 +53,7 @@ def _bereich(m, name, alter_s, mb=0, marke_s=None):
     _alt(d, alter_s)
     if marke_s is not None:
         marke = m.GENUTZT / name
-        marke.touch()
+        marke.write_bytes(b"1")                  # Nutzung: Marke mit Inhalt, wie genutzt() sie schreibt
         _alt(marke, marke_s)
     return d
 
@@ -97,7 +99,7 @@ def test_sync_setzt_marke(ci, monkeypatch):
 def test_lauf_setzt_marke(ci):
     d = _bereich(ci, "agent-lauf", 5 * TAG)
     _alt(d, 5 * TAG)
-    (ci.GENUTZT / "agent-lauf").touch()
+    (ci.GENUTZT / "agent-lauf").write_bytes(b"1")
     _alt(ci.GENUTZT / "agent-lauf", 5 * TAG)
     with pytest.raises(SystemExit):              # Unterordner fehlt: Abbruch nach dem Festhalten der Nutzung
         ci.cmd_run(["agent-lauf", "fehlt", "none", "60", "10", "0", "--", "true"], False)
@@ -150,3 +152,110 @@ def test_cache_bleibt_vierzehn_tage(ci):
         _alt(d, s)
     assert ci.cmd_aufraeumen([]) == 0
     assert jung.exists() and not alt.exists()
+
+
+# ---- ReviewCodex zu #37 @ 28384d34: M1 Sperre, M2 keine Linkfolge, M3 continue
+
+
+def test_gehaltene_sperre_schuetzt(ci):
+    """Ein Sync oder Lauf hält die Marke geteilt; der Aufräumer überspringt den Bereich, danach nicht mehr."""
+    d = _bereich(ci, "agent-belegt", 5 * TAG, marke_s=5 * TAG)
+    fd = ci._marke("agent-belegt", fcntl.LOCK_SH)
+    try:
+        assert ci.cmd_aufraeumen([]) == 0
+        assert d.exists()
+    finally:
+        os.close(fd)
+    assert ci.cmd_aufraeumen([]) == 0
+    assert not d.exists() and not (ci.GENUTZT / "agent-belegt").exists()
+
+
+def test_loeschen_unter_exklusiver_sperre(ci, monkeypatch):
+    """Während rmtree kann kein Sync die Marke nehmen: Er wartet, bis der Aufräumer fertig ist."""
+    d = _bereich(ci, "agent-weg", 5 * TAG)
+    gesehen = []
+    echt = shutil.rmtree
+
+    def pruefen(pfad, *a, **k):
+        gesehen.append(ci._marke(Path(pfad).name, fcntl.LOCK_SH, warten=False))
+        return echt(pfad, *a, **k)
+    monkeypatch.setattr(ci.shutil, "rmtree", pruefen)
+    assert ci.cmd_aufraeumen([]) == 0
+    assert gesehen == [None] and not d.exists()
+
+
+def test_nutzung_kurz_vor_der_sperre(ci, monkeypatch):
+    """Kommt ein Sync nach der ersten Messung und vor der Sperre, misst der Aufräumer unter der Sperre neu."""
+    d = _bereich(ci, "agent-spaet", 5 * TAG, marke_s=5 * TAG)
+    echt = ci._marke
+
+    def spaet(name, art, warten=True):
+        if art == fcntl.LOCK_EX:
+            os.close(ci.genutzt(name))
+        return echt(name, art, warten)
+    monkeypatch.setattr(ci, "_marke", spaet)
+    assert ci.cmd_aufraeumen([]) == 0
+    assert d.exists()
+
+
+def test_lauf_haelt_sperre(ci):
+    """cmd_run nimmt die Marke geteilt; solange der Prozess lebt, bleibt der Bereich."""
+    d = _bereich(ci, "agent-laeuft", 5 * TAG)
+    (d / "tests").mkdir()
+    gefangen = {}
+    echt = ci.genutzt
+
+    def merken(name):
+        gefangen["fd"] = echt(name)
+        return gefangen["fd"]
+    ci.genutzt = merken
+    try:
+        with pytest.raises(SystemExit):
+            ci.cmd_run(["agent-laeuft", "fehlt", "none", "60", "10", "0", "--", "true"], False)
+        _alt(ci.GENUTZT / "agent-laeuft", 5 * TAG)
+        _alt(d, 5 * TAG)
+        assert ci.cmd_aufraeumen([]) == 0 and d.exists()
+    finally:
+        os.close(gefangen["fd"])
+        ci.genutzt = echt
+
+
+def test_marke_als_link_folgt_nicht(ci, tmp_path):
+    fremd = tmp_path / "fremd.txt"
+    fremd.write_text("x")
+    _alt(fremd, 10 * TAG)
+    vorher = fremd.stat().st_mtime
+    d = _bereich(ci, "agent-link", 5 * TAG)
+    (ci.GENUTZT / "agent-link").symlink_to(fremd)
+    with pytest.raises(SystemExit):
+        ci.genutzt("agent-link")
+    assert ci.cmd_aufraeumen([]) == 1             # Marke ist ein Link: gemeldet, nichts gelöscht
+    assert fremd.read_text() == "x" and fremd.stat().st_mtime == vorher and d.exists()
+
+
+def test_markenordner_als_link(ci, tmp_path):
+    fremd = tmp_path / "fremd"
+    fremd.mkdir()
+    (fremd / "wichtig").write_text("x")
+    shutil.rmtree(ci.GENUTZT)
+    ci.GENUTZT.symlink_to(fremd)
+    with pytest.raises(SystemExit):
+        ci.cmd_aufraeumen([])
+    assert (fremd / "wichtig").read_text() == "x"
+
+
+def test_frisch_nach_sortierung_haelt_rest_nicht_auf(ci, monkeypatch):
+    monkeypatch.setattr(ci, "_ws_grenze", lambda: 0.0015, raising=False)
+    a = _bereich(ci, "a-alt", 2 * TAG, mb=1, marke_s=2 * TAG)
+    b = _bereich(ci, "b-mittel", 1 * TAG, mb=1, marke_s=1 * TAG)
+    c = _bereich(ci, "c-jung", 3 * 3600, mb=1, marke_s=3 * 3600)
+    echt = sorted
+
+    def sortieren(werte, **k):
+        aus = echt(werte, **k)
+        if k.get("key") is not None:
+            os.close(ci.genutzt("a-alt"))        # a wird nach dem Sortieren genutzt
+        return aus
+    monkeypatch.setattr(ci, "sorted", sortieren, raising=False)
+    assert ci.cmd_aufraeumen([]) == 0
+    assert a.exists() and not b.exists() and not c.exists()

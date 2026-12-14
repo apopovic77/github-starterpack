@@ -281,6 +281,10 @@ Auslagern auf mac, wenn zwei Suiten gleichzeitig liefen.
   außerhalb des Arbeitsbereichs, weil rsync `--delete` darin aufräumt. Liegen die übrigen Arbeitsbereiche
   zusammen über `STUDIO_CI_WS_GB` (Vorgabe 40), gehen die am längsten ungenutzten, bis die Grenze hält,
   nie einer aus den letzten 2 Stunden. Ein Fehler beim Löschen endet mit rc 1 und steht auf stderr.
+- **Sperre je Arbeitsbereich:** Die Marke ist zugleich die Sperre. Sync (Gate, über `execv` bis rsync endet)
+  und Lauf (bis zum Ende, mit `--detach` im Kindprozess) halten sie geteilt. Der Aufräumer nimmt sie
+  exklusiv ohne Warten, misst darunter neu und überspringt einen belegten Bereich. Marken und ihr Ordner
+  werden ohne Linkfolge geöffnet. Sind `ci`, `ws` oder `ws-genutzt` ein Link, bricht `studio-ci` ab.
 - **Ein Arbeitsbereich je Worktree:** Der Client benennt ihn `<agent>-<ordnername>`. Jeder neue Worktree
   ist also ein eigener voller Arbeitsbereich (am 14.12.2026 kamen so 326 an einem Tag dazu, rund 22 GB).
   Einen gemeinsamen je Agent und Repo gibt es bewusst nicht: Gegenproben laufen aus zwei Worktrees
