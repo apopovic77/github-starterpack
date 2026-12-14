@@ -303,29 +303,44 @@ def sha_files(base: Path, names):
 
 
 class Lock:
+    """Exklusive Sperre über eine eigene reguläre Datei. Geöffnet ohne Linkfolge, ohne Kürzen und ohne Warten auf eine
+    FIFO; ein Link, eine FIFO oder ein Hardlink wirft. Entfernt der Aufräumer die Datei, während wir warten (#6698),
+    sperrt der Wartende danach die neue: sonst kämen zwei Läufe zugleich hinein."""
+
     def __init__(self, path: Path):
         self.path = path
-        self.fh = None
+        self.fd = None
+
+    @staticmethod
+    def _eigene(st) -> None:
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise OSError(errno.EINVAL, "Sperrdatei ist keine eigene Datei")
 
     def __enter__(self):
-        # Der Aufräumer entfernt verwaiste Sperrdateien (#6698). Gehört der Pfad nach dem flock nicht mehr zu unserer
-        # offenen Datei, wäre die Sperre wertlos: dann neu öffnen und neu sperren.
         while True:
-            self.fh = open(self.path, "w")
-            fcntl.flock(self.fh, fcntl.LOCK_EX)
-            offen = os.fstat(self.fh.fileno())
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
             try:
-                pfad = os.stat(self.path, follow_symlinks=False)
-            except FileNotFoundError:
-                pfad = None
-            if pfad is not None and (pfad.st_dev, pfad.st_ino) == (offen.st_dev, offen.st_ino):
-                return self
-            fcntl.flock(self.fh, fcntl.LOCK_UN)
-            self.fh.close()
+                self._eigene(os.fstat(fd))
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                offen = os.fstat(fd)
+                try:
+                    pfad = os.stat(self.path, follow_symlinks=False)
+                except FileNotFoundError:
+                    pfad = None
+                if offen.st_nlink > 0 and pfad is not None and (pfad.st_dev, pfad.st_ino) == (offen.st_dev,
+                                                                                           offen.st_ino):
+                    self._eigene(offen)
+                    self.fd = fd
+                    return self
+            except BaseException:
+                os.close(fd)
+                raise
+            os.close(fd)                            # entfernt oder ersetzt: neu öffnen (gibt die Sperre frei)
 
     def __exit__(self, *a):
-        fcntl.flock(self.fh, fcntl.LOCK_UN)
-        self.fh.close()
+        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        os.close(self.fd)
+        self.fd = None
 
 
 def log(out, msg):
@@ -1262,99 +1277,141 @@ def _marken_putzen(fehler: list) -> None:
 
 
 def _sperren_putzen(alt, fehler: list) -> int:
-    """Verwaiste Sperrdateien `WS/<name>.lock` (#6698): kein Arbeitsbereich mehr, reguläre Datei, mtime alt. Gelöscht
-    wird unter der exklusiven Marke von `<name>` und nach erneuter Prüfung; ein wartender `Lock` öffnet dann neu."""
+    """Verwaiste Sperrdateien `WS/<name>.lock` (#6698): Arbeitsbereich belegt abwesend, reguläre Datei, mtime alt.
+    Gelöscht wird unter der exklusiven Marke von `<name>` und nach erneuter Prüfung; ein wartender `Lock` öffnet dann
+    neu. Ein anderer Lesefehler als „nicht vorhanden“ wird gemeldet, gelöscht wird dann nichts."""
     n = 0
+
+    def verwaist(sperre: Path, bereich: Path) -> bool:
+        try:
+            st = os.lstat(sperre)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(st.st_mode) or not alt(st.st_mtime):
+            return False
+        try:
+            os.lstat(bereich)
+        except FileNotFoundError:
+            return True
+        return False
+
     for eintrag in sorted(os.listdir(WS)) if WS.exists() else []:
         name = eintrag[:-len(".lock")]
-        if not eintrag.endswith(".lock") or not NAME_RE.match(name):
+        if not eintrag.endswith(".lock") or not NAME_RE.fullmatch(name):
             continue
         sperre, bereich = WS / eintrag, WS / name
-
-        def verwaist() -> bool:
-            try:
-                st = sperre.lstat()
-            except FileNotFoundError:
-                return False
-            return stat.S_ISREG(st.st_mode) and not os.path.lexists(bereich) and alt(st.st_mtime)
-
-        if not verwaist():
-            continue
         try:
+            if not verwaist(sperre, bereich):
+                continue
             fd = _marke(name, fcntl.LOCK_EX, warten=False)
         except OSError as e:
-            fehler.append(f"ws/{eintrag}: Marke {type(e).__name__}")
+            fehler.append(f"ws/{eintrag}: {type(e).__name__}")
             continue
         if fd is None:
             continue
         try:
-            if verwaist():
-                try:
-                    sperre.unlink()
-                    n += 1
-                except FileNotFoundError:
-                    pass
-                except OSError as e:
-                    fehler.append(f"ws/{eintrag}: {type(e).__name__}")
+            if verwaist(sperre, bereich):
+                sperre.unlink()
+                n += 1
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            fehler.append(f"ws/{eintrag}: {type(e).__name__}")
         finally:
             os.close(fd)
     return n
 
 
 TMP_BLEIBT = {"kein-xdg"}                           # XDG_CONFIG_HOME der Läufe
+_ORDNER_OEFFNEN = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
-def _ordner_freigeben(p: Path) -> None:
-    """Alle Ordner unter `p` (ohne Links) auf 0700, bevor `os.walk` hineinsieht: Tests lassen schreib- oder
-    lesegeschützte Ordner zurück, an denen rmtree sonst scheitert."""
-    os.chmod(p, stat.S_IRWXU)
-    for wurzel, ordner, _dateien in os.walk(p):
-        for name in ordner:
-            q = os.path.join(wurzel, name)
-            if stat.S_ISDIR(os.lstat(q).st_mode):
-                os.chmod(q, stat.S_IRWXU)
-
-
-def _tmp_weg(p: Path, fehler: list) -> int:
-    """Einen Eintrag in `CI/tmp` ohne Linkfolge löschen; scheitert ein Ordner, einmal freigeben und erneut."""
+def _rechte_ohne_linkfolge(name: str, dfd: int) -> bool:
+    """chmod 0700 am Eintrag `name` in `dfd`, ohne einem Link zu folgen. Kann die Plattform das nicht (Linux kennt
+    kein lchmod), False: dann bleibt der Eintrag stehen und wird gemeldet."""
     try:
-        if stat.S_ISDIR(p.lstat().st_mode):
+        os.chmod(name, stat.S_IRWXU, dir_fd=dfd, follow_symlinks=False)
+    except (NotImplementedError, OSError):
+        return False
+    return True
+
+
+def _weg_relativ(dfd: int, name: str, st) -> None:
+    """`name` in `dfd` löschen, Ordner rekursiv über Deskriptoren, nie über einen Pfad und nie über einen Link.
+    `st` ist der geprüfte Stand; weicht der geöffnete Ordner ab, wirft es. Schreibgeschützte Ordner bekommen über
+    ihren Deskriptor 0700, unlesbare nur über chmod ohne Linkfolge, sonst wirft es."""
+    if not stat.S_ISDIR(st.st_mode):
+        os.unlink(name, dir_fd=dfd)
+        return
+    try:
+        fd = os.open(name, _ORDNER_OEFFNEN, dir_fd=dfd)
+    except PermissionError:
+        if not _rechte_ohne_linkfolge(name, dfd):
+            raise
+        fd = os.open(name, _ORDNER_OEFFNEN, dir_fd=dfd)
+    try:
+        offen = os.fstat(fd)
+        if (offen.st_dev, offen.st_ino) != (st.st_dev, st.st_ino):
+            raise OSError(errno.ESTALE, "Ordner wurde ausgetauscht")
+        if stat.S_IMODE(offen.st_mode) & stat.S_IRWXU != stat.S_IRWXU:
+            os.fchmod(fd, stat.S_IRWXU)
+        with os.scandir(fd) as it:
+            kinder = [e.name for e in it]
+        for kind in kinder:
             try:
-                shutil.rmtree(p)
-            except OSError:
-                _ordner_freigeben(p)
-                shutil.rmtree(p)
-        else:
-            p.unlink()
-    except FileNotFoundError:
-        return 0
-    except OSError as e:
-        fehler.append(f"tmp/{p.name}: {type(e).__name__}")
-        return 0
-    return 1
+                kst = os.stat(kind, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            _weg_relativ(fd, kind, kst)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=dfd)
 
 
 def _tmp_putzen(alt, fehler: list) -> int:
     """Reste in `CI/tmp` (#6698): Lauf-Ordner abgebrochener Läufe und lose Testdateien, mtime älter als
-    AUFRAEUMEN_TAGE. Ein Lauf dauert höchstens MAX_TIMEOUT; was so alt ist, gehört keinem laufenden mehr."""
-    tmp = CI / "tmp"
+    AUFRAEUMEN_TAGE. Ein Lauf dauert höchstens MAX_TIMEOUT; was so alt ist, gehört keinem laufenden mehr. `tmp` ist
+    über einen Deskriptor gebunden; jeder Eintrag wird erst unter einen Zufallsnamen beiseitegelegt und dort geprüft.
+    Ein frischer Ersatz unter dem alten Namen kommt zurück und bleibt."""
     try:
-        st = tmp.lstat()
+        tfd = os.open(str(CI / "tmp"), _ORDNER_OEFFNEN)
     except FileNotFoundError:
         return 0
-    if not stat.S_ISDIR(st.st_mode):
+    except OSError:
         fehler.append("tmp ist kein Ordner")
         return 0
     n = 0
-    for p in sorted(tmp.iterdir()):
-        if p.name in TMP_BLEIBT:
-            continue
-        try:
-            t = p.lstat().st_mtime
-        except FileNotFoundError:
-            continue
-        if alt(t):
-            n += _tmp_weg(p, fehler)
+    try:
+        with os.scandir(tfd) as it:
+            namen = sorted(e.name for e in it)
+        for name in namen:
+            if name in TMP_BLEIBT:
+                continue
+            try:
+                st = os.stat(name, dir_fd=tfd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if not alt(st.st_mtime):
+                continue
+            beiseite = f".studio-ci-weg-{uuid.uuid4().hex}"
+            try:
+                os.rename(name, beiseite, src_dir_fd=tfd, dst_dir_fd=tfd)
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                fehler.append(f"tmp/{name}: {type(e).__name__}")
+                continue
+            try:
+                jetzt = os.stat(beiseite, dir_fd=tfd, follow_symlinks=False)
+                if (jetzt.st_dev, jetzt.st_ino) != (st.st_dev, st.st_ino) or not alt(jetzt.st_mtime):
+                    os.rename(beiseite, name, src_dir_fd=tfd, dst_dir_fd=tfd)    # frischer Ersatz bleibt
+                    continue
+                _weg_relativ(tfd, beiseite, jetzt)
+                n += 1
+            except OSError as e:
+                fehler.append(f"tmp/{name}: {type(e).__name__}")
+    finally:
+        os.close(tfd)
     return n
 
 
