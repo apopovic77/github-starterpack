@@ -281,6 +281,20 @@ Auslagern auf mac, wenn zwei Suiten gleichzeitig liefen.
   außerhalb des Arbeitsbereichs, weil rsync `--delete` darin aufräumt. Liegen die übrigen Arbeitsbereiche
   zusammen über `STUDIO_CI_WS_GB` (Vorgabe 40), gehen die am längsten ungenutzten, bis die Grenze hält,
   nie einer aus den letzten 2 Stunden. Ein Fehler beim Löschen endet mit rc 1 und steht auf stderr.
+- **Reste (#6698):** Danach gehen verwaiste Sperrdateien `~/ci/ws/<name>.lock`. Verwaist heißt: Der
+  Arbeitsbereich fehlt nachweislich (jeder andere Lesefehler wird gemeldet, gelöscht wird dann nichts), und
+  die Datei ist älter als 3 Tage. Gelöscht wird unter der exklusiven Marke. Außerdem geht alles direkt unter
+  `~/ci/tmp`, das älter als 3 Tage ist: Lauf-Ordner abgebrochener Läufe und lose Testreste.
+  - `tmp` ist dabei über einen Deskriptor gebunden.
+  - Jeder Eintrag wird zuerst unter einen Zufallsnamen `.studio-ci-weg-…` beiseitegelegt und dort noch einmal
+    geprüft. Eine frische Datei unter dem alten Namen kommt per `link` zurück und ersetzt dabei nichts. Ein
+    frischer Ordner oder ein inzwischen belegter Name: Der Eintrag bleibt beiseite, gemeldet mit Ablageort (rc 1).
+  - Gelöscht wird über Deskriptoren, nie über einen Link. Rechte ändert der Aufräumer nur per `fchmod` am
+    gebundenen Ordner. Ein Ordner, der sich nicht öffnen lässt (Modus 000), bleibt stehen und wird gemeldet.
+  - `kein-xdg` bleibt. Ist `~/ci/tmp` kein Ordner, wird dort nichts gelöscht (rc 1).
+- **Sperrdatei je Lauf:** `Lock` öffnet ohne Linkfolge, ohne Kürzen und ohne Warten an einer FIFO. Es nimmt
+  nur eine eigene reguläre Datei an. Ein Link, eine FIFO oder ein Hardlink bricht ab. Hat der Aufräumer die
+  Datei entfernt, während ein Lauf wartet, sperrt der Lauf nach dem `flock` die neue Datei.
 - **Sperre je Arbeitsbereich:** Die Marke ist zugleich die Sperre. Sync (Gate, über `execv` bis rsync endet)
   und Lauf (bis zum Ende, mit `--detach` im Kindprozess) halten sie geteilt. Der Aufräumer nimmt sie
   exklusiv ohne Warten, misst darunter neu und überspringt einen belegten Bereich. Marken und ihr Ordner
