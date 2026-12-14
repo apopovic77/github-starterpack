@@ -59,7 +59,7 @@ def test_mac_rueckfall_ueber_agentos_schwer_nice_taskpolicy(welt, capsys):
     assert len(lauf.aufrufe) == 1
     args, kw = lauf.aufrufe[0]
     assert args == [str(schwer), "--name", "studio-test:cloud-api", "--warten", "30", "--",
-                    "nice", "-n", "15", "taskpolicy", "-b", "/opt/homebrew/bin/timeout", "900",
+                    "nice", "-n", "15", "taskpolicy", "-b", "/opt/homebrew/bin/timeout", "-k", "60", "900",
                     "python3", "-m", "pytest", "-q", "tests/test_x.py"]
     assert kw["cwd"] == wd
     tmpdir = Path(kw["env"]["TMPDIR"])

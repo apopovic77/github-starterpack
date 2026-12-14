@@ -229,7 +229,10 @@ Auslagern auf mac, wenn zwei Suiten gleichzeitig liefen.
   `authorized_keys`, mit demselben Zwangsbefehl und `from="127.0.0.1,::1"`. So lässt sich jeder Rechner einzeln sperren.
 - **Client:** `~/.local/bin/studio-test` (dieselbe Datei wie am Kern).
 - **Rückfall unter macOS** (rc 255, Sperre, `--local`): Es gibt kein systemd und kein ionice. Deshalb läuft der Rückfall so:
-  `agentos-schwer --name studio-test:<repo> --warten 30 -- nice -n 15 taskpolicy -b timeout <s> <befehl>`.
+  `agentos-schwer --name studio-test:<repo> --warten 30 -- nice -n 15 taskpolicy -b timeout -k 60 <s> <befehl>`.
+  `-k 60` (#6575): Ein Lauf, der TERM ignoriert, endet 60 s nach dem Zeitlimit hart und gibt die Sperre frei. Mit
+  der Vorrangklasse von `agentos-schwer` (agentos-betrieb) bringt die Abnahme einen laufenden Entwicklerlauf zur
+  Abgabe (Name `studio-test:*`).
   - `agentos-schwer` lässt höchstens einen schweren Job zugleich laufen (#3924). Ist die Sperre nach 30 min noch belegt,
     startet nichts, und der Aufrufer bekommt rc 75 (später erneut).
   - `taskpolicy -b` legt den Lauf auf Hintergrund-QoS, das drosselt CPU und I/O.
