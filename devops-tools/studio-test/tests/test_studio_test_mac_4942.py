@@ -42,6 +42,7 @@ def welt(tmp_path, monkeypatch):
     schwer.write_text("#!/bin/sh\nexit 0\n")
     schwer.chmod(0o755)
     monkeypatch.setattr(st, "SCHWER", schwer)
+    monkeypatch.setattr(st, "PLATZ_DIR", tmp_path / "plaetze")  # #6589: nicht die echten Plätze am Kern belegen
     monkeypatch.setattr(st, "repo_name", lambda root: "cloud-api")
     monkeypatch.setattr(st.sys, "platform", "darwin")
     # Fester Rechnername: Am Kern hiesse er „arkserver“, und genau das darf die mac-Ausgabe nicht enthalten (#5310).
