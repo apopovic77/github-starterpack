@@ -32,12 +32,13 @@ siehe unten), den nur der Runner erreicht. Dessen Exit-Code ist ein Pipeline-Erg
 ./devops test --detach                # Lauf-ID, nicht warten
 studio-test status <lauf-id>          # Stand
 studio-test log <lauf-id>             # volles Log
-studio-test --local                   # gleich lokal, gedrosselt (arkserver: agent-tests.slice, mac: agentos-schwer)
+studio-test --local                   # gleich lokal, gedrosselt (arkserver: agent-tests.slice, 3 Plätze; mac: agentos-schwer)
 studio-test ping                      # studio erreichbar, Plätze belegt
 ```
 
 Rückgabewerte: der des Tests; 124 bei Zeitlimit; Rückfall auf arkserver bei rc 255 (keine Verbindung)
 oder 75 (alle Plätze länger als `TEST_WAIT` belegt).
+Am Kern endet ein lokaler Lauf mit rc 75, wenn dort 30 min lang alle drei Plätze belegt sind (#6589).
 
 ### Konfiguration je Repo
 
@@ -183,6 +184,22 @@ Jeder Benutzer hat eigene Plätze. Ohne Abstimmung verdrängten Entwicklungsläu
 - **Auf studio seit 13.12.2026 15:16Z** (Gate 1ef5bc7c, Sicherungen `/var/root/studio-ci.vor-6518-20261213T151649Z` und `/var/root/agentos-release-authorized_keys.vor-6518-20261213T151649Z`). Rückweg des Gates zuletzt geprobt am 13.12.2026: zurück auf afdd786a um 15:17:01Z, `ping` ok; wieder vor auf 1ef5bc7c um 15:17:03Z, `ping` ok.
 - **Live-Probe 13.12.2026:** Sperre als agentos-release gehalten. Entwicklungslauf ohne `--detach`: Grund, Rückfall auf arkserver, rc 0. Mit `--detach`: Grund, rc 75. Ohne Sperre lief derselbe Lauf auf studio.
 - Tests: `tests/test_studio_ci_vorrang_6518.py`.
+
+### Plätze am Kern (#6589, 14.12.2026)
+
+Am Kern rechnen höchstens **3** Läufe zugleich lokal. Das gilt für den Rückfall und für `--local`; mac (agentos-schwer) und studio sind davon unberührt.
+
+- **Anlass:** Am 14.12. war studio durch die Takt-Suite belegt, und 26 pytest liefen gleichzeitig in `agent-tests.slice`. Die Platte stand bei io some 92–97 %, der Kapazitäts-Sammler lief in seine Zeitgrenze, und ein Neustart von project-gate hing 25 s. Die Slice drosselt nur CPU, IO lässt sich dort nicht begrenzen (der Benutzer-Manager delegiert kein io, der Kern hat mq-deadline).
+- **So geht es:**
+  - Je Platz gibt es eine Sperrdatei `/run/lock/studio-test/platz-1` … `platz-3` mit `flock`. Der Ordner ist 1777 wie `/run/lock`, die Dateien sind für alle lesbar.
+  - Der Lauf nimmt den ersten freien Platz. Der Dateideskriptor geht an den Testprozess (bei `--teile` an jeden Teil) mit. Der Platz bleibt also belegt, bis der Test wirklich endet, auch wenn studio-test vorher abbricht.
+  - Sind alle Plätze belegt, meldet der Lauf „alle 3 Plätze am Kern belegt“ und prüft alle 2 s erneut, höchstens 30 min lang. Danach startet nichts, und der Aufrufer bekommt rc 75 mit dem Hinweis auf `--detach`.
+  - Ist der Ordner nicht nutzbar, startet ebenfalls nichts (rc 75, „Plätze am Kern nicht lesbar“). Ungebremst läuft nichts.
+  - `timeout -k 60` wie auf mac (#6575): Ein Lauf, der TERM ignoriert, endet 60 s nach dem Zeitlimit hart und gibt seinen Platz frei.
+- **Prüfen:** `for f in /run/lock/studio-test/platz-*; do flock -n "$f" true && echo "$f frei" || echo "$f belegt"; done`. Wer einen Platz hält, zeigt `fuser -v /run/lock/studio-test/platz-*` (nur eigene Prozesse ohne root).
+- **Grenze:** Ein Lauf mit `--teile k` zählt als ein Platz, seine Teile teilen sich die CPU-Quote des Laufs.
+- **Rückweg:** die vorige Fassung von `studio-test` installieren. Die Sperrdateien sind flüchtig und stören die alte Fassung nicht.
+- Tests: `tests/test_studio_test_plaetze_6589.py`.
 
 ### Nicht als root (#6012, 10.12.2026)
 
