@@ -281,6 +281,11 @@ Auslagern auf mac, wenn zwei Suiten gleichzeitig liefen.
   außerhalb des Arbeitsbereichs, weil rsync `--delete` darin aufräumt. Liegen die übrigen Arbeitsbereiche
   zusammen über `STUDIO_CI_WS_GB` (Vorgabe 40), gehen die am längsten ungenutzten, bis die Grenze hält,
   nie einer aus den letzten 2 Stunden. Ein Fehler beim Löschen endet mit rc 1 und steht auf stderr.
+- **Reste (#6698):** Danach gehen verwaiste Sperrdateien `~/ci/ws/<name>.lock` (kein Arbeitsbereich mehr,
+  älter als 3 Tage, gelöscht unter der exklusiven Marke) und alles direkt unter `~/ci/tmp`, das älter als
+  3 Tage ist: Lauf-Ordner abgebrochener Läufe und lose Testreste, ohne Linkfolge, schreibgeschützte Ordner
+  werden dafür einmal auf 0700 gesetzt. `kein-xdg` bleibt. Ist `~/ci/tmp` kein Ordner, wird dort nichts
+  gelöscht (rc 1). Ein Lauf, der auf eine eben entfernte Sperrdatei wartet, öffnet nach dem `flock` neu.
 - **Sperre je Arbeitsbereich:** Die Marke ist zugleich die Sperre. Sync (Gate, über `execv` bis rsync endet)
   und Lauf (bis zum Ende, mit `--detach` im Kindprozess) halten sie geteilt. Der Aufräumer nimmt sie
   exklusiv ohne Warten, misst darunter neu und überspringt einen belegten Bereich. Marken und ihr Ordner

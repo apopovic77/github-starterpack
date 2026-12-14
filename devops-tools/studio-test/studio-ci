@@ -308,9 +308,20 @@ class Lock:
         self.fh = None
 
     def __enter__(self):
-        self.fh = open(self.path, "w")
-        fcntl.flock(self.fh, fcntl.LOCK_EX)
-        return self
+        # Der Aufräumer entfernt verwaiste Sperrdateien (#6698). Gehört der Pfad nach dem flock nicht mehr zu unserer
+        # offenen Datei, wäre die Sperre wertlos: dann neu öffnen und neu sperren.
+        while True:
+            self.fh = open(self.path, "w")
+            fcntl.flock(self.fh, fcntl.LOCK_EX)
+            offen = os.fstat(self.fh.fileno())
+            try:
+                pfad = os.stat(self.path, follow_symlinks=False)
+            except FileNotFoundError:
+                pfad = None
+            if pfad is not None and (pfad.st_dev, pfad.st_ino) == (offen.st_dev, offen.st_ino):
+                return self
+            fcntl.flock(self.fh, fcntl.LOCK_UN)
+            self.fh.close()
 
     def __exit__(self, *a):
         fcntl.flock(self.fh, fcntl.LOCK_UN)
@@ -1250,10 +1261,108 @@ def _marken_putzen(fehler: list) -> None:
             os.close(fd)
 
 
+def _sperren_putzen(alt, fehler: list) -> int:
+    """Verwaiste Sperrdateien `WS/<name>.lock` (#6698): kein Arbeitsbereich mehr, reguläre Datei, mtime alt. Gelöscht
+    wird unter der exklusiven Marke von `<name>` und nach erneuter Prüfung; ein wartender `Lock` öffnet dann neu."""
+    n = 0
+    for eintrag in sorted(os.listdir(WS)) if WS.exists() else []:
+        name = eintrag[:-len(".lock")]
+        if not eintrag.endswith(".lock") or not NAME_RE.match(name):
+            continue
+        sperre, bereich = WS / eintrag, WS / name
+
+        def verwaist() -> bool:
+            try:
+                st = sperre.lstat()
+            except FileNotFoundError:
+                return False
+            return stat.S_ISREG(st.st_mode) and not os.path.lexists(bereich) and alt(st.st_mtime)
+
+        if not verwaist():
+            continue
+        try:
+            fd = _marke(name, fcntl.LOCK_EX, warten=False)
+        except OSError as e:
+            fehler.append(f"ws/{eintrag}: Marke {type(e).__name__}")
+            continue
+        if fd is None:
+            continue
+        try:
+            if verwaist():
+                try:
+                    sperre.unlink()
+                    n += 1
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    fehler.append(f"ws/{eintrag}: {type(e).__name__}")
+        finally:
+            os.close(fd)
+    return n
+
+
+TMP_BLEIBT = {"kein-xdg"}                           # XDG_CONFIG_HOME der Läufe
+
+
+def _ordner_freigeben(p: Path) -> None:
+    """Alle Ordner unter `p` (ohne Links) auf 0700, bevor `os.walk` hineinsieht: Tests lassen schreib- oder
+    lesegeschützte Ordner zurück, an denen rmtree sonst scheitert."""
+    os.chmod(p, stat.S_IRWXU)
+    for wurzel, ordner, _dateien in os.walk(p):
+        for name in ordner:
+            q = os.path.join(wurzel, name)
+            if stat.S_ISDIR(os.lstat(q).st_mode):
+                os.chmod(q, stat.S_IRWXU)
+
+
+def _tmp_weg(p: Path, fehler: list) -> int:
+    """Einen Eintrag in `CI/tmp` ohne Linkfolge löschen; scheitert ein Ordner, einmal freigeben und erneut."""
+    try:
+        if stat.S_ISDIR(p.lstat().st_mode):
+            try:
+                shutil.rmtree(p)
+            except OSError:
+                _ordner_freigeben(p)
+                shutil.rmtree(p)
+        else:
+            p.unlink()
+    except FileNotFoundError:
+        return 0
+    except OSError as e:
+        fehler.append(f"tmp/{p.name}: {type(e).__name__}")
+        return 0
+    return 1
+
+
+def _tmp_putzen(alt, fehler: list) -> int:
+    """Reste in `CI/tmp` (#6698): Lauf-Ordner abgebrochener Läufe und lose Testdateien, mtime älter als
+    AUFRAEUMEN_TAGE. Ein Lauf dauert höchstens MAX_TIMEOUT; was so alt ist, gehört keinem laufenden mehr."""
+    tmp = CI / "tmp"
+    try:
+        st = tmp.lstat()
+    except FileNotFoundError:
+        return 0
+    if not stat.S_ISDIR(st.st_mode):
+        fehler.append("tmp ist kein Ordner")
+        return 0
+    n = 0
+    for p in sorted(tmp.iterdir()):
+        if p.name in TMP_BLEIBT:
+            continue
+        try:
+            t = p.lstat().st_mtime
+        except FileNotFoundError:
+            continue
+        if alt(t):
+            n += _tmp_weg(p, fehler)
+    return n
+
+
 def cmd_aufraeumen(_args):
     """Läufe und Arbeitsbereiche nach AUFRAEUMEN_TAGE ohne Nutzung, Caches nach CACHE_TAGE. Liegen die übrigen
     Arbeitsbereiche zusammen über STUDIO_CI_WS_GB (Vorgabe WS_GRENZE_GB_VORGABE), gehen die am längsten ungenutzten,
-    bis die Grenze hält, nie einer aus den letzten WS_SCHONFRIST_S. Ein Fehler beim Löschen endet mit rc 1."""
+    bis die Grenze hält, nie einer aus den letzten WS_SCHONFRIST_S. Danach verwaiste Sperrdateien der Arbeitsbereiche
+    und alte Reste in CI/tmp (#6698). Ein Fehler beim Löschen endet mit rc 1."""
     ensure_dirs()                                   # bricht ab, wenn ci, ws oder ws-genutzt ein Link ist (#37 M2)
     now = time.time()
     n = 0
@@ -1297,6 +1406,8 @@ def cmd_aufraeumen(_args):
             if _bereich_weg(d, ausser_schonfrist, fehler):
                 gesamt -= groessen[d]
                 n += 1
+    n += _sperren_putzen(alt, fehler)               # vor _marken_putzen: dort gehen die Marken ohne Arbeitsbereich
+    n += _tmp_putzen(alt, fehler)
     _marken_putzen(fehler)
     print(f"aufgeräumt: {n}")
     print(json.dumps({"ws_gb": None if gesamt is None else round(gesamt / 1e9, 2),
