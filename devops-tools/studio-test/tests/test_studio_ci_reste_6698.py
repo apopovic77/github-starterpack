@@ -260,19 +260,59 @@ def test_kein_xdg_bleibt(ci):
     assert xdg.is_dir()
 
 
-def test_geschuetzte_testreste_gehen(ci):
+def test_schreibgeschuetzte_testreste_gehen(ci):
     alt = _tmp(ci) / "pytest-of-agentos-ci"
     nur_lesen = alt / "pytest-1" / "nur-lesen"
     nur_lesen.mkdir(parents=True)
     (nur_lesen / "f.txt").write_text("x")
-    gesperrt = alt / "pytest-1" / "gesperrt"
-    gesperrt.mkdir()
-    (gesperrt / "g.txt").write_text("x")
     os.chmod(nur_lesen, stat.S_IRUSR | stat.S_IXUSR)
-    os.chmod(gesperrt, 0)
+    os.chmod(alt / "pytest-1", stat.S_IRUSR | stat.S_IXUSR)
     _alt(alt, 19 * TAG)
     assert ci.cmd_aufraeumen([]) == 0
     assert not alt.exists()
+
+
+def test_unlesbarer_ordner_bleibt_ohne_chmod_am_namen(ci, monkeypatch, capsys):
+    """Ein Ordner mit Modus 000 lässt sich nicht als Deskriptor binden: Er bleibt stehen und wird gemeldet. Rechte
+    ändert der Aufräumer nur per fchmod am gebundenen Ordner, nie per chmod am Namen (ReviewCodex 30752 M2b)."""
+    if os.geteuid() == 0:
+        pytest.skip("root liest auch Modus 000")
+    alt = _tmp(ci) / "20261201-000000-ffffff"
+    gesperrt = alt / "gesperrt"
+    gesperrt.mkdir(parents=True)
+    (gesperrt / "g.txt").write_text("x")
+    os.chmod(gesperrt, 0)
+    _alt(alt, 10 * TAG)
+    aufrufe = []
+    with monkeypatch.context() as mp:
+        mp.setattr(ci.os, "chmod", lambda *a, **k: aufrufe.append(a))
+        rc = ci.cmd_aufraeumen([])
+    assert rc == 1 and not aufrufe
+    [rest] = _beiseite(ci)                           # beiseitegelegt, Inhalt unberührt
+    os.chmod(rest / "gesperrt", stat.S_IRWXU)
+    assert (rest / "gesperrt" / "g.txt").read_text() == "x"
+    assert f"tmp/20261201-000000-ffffff (liegt unter tmp/{rest.name}): PermissionError" in capsys.readouterr().err
+
+
+def test_lesefehler_in_tmp_raeumt_den_rest(ci, monkeypatch, capsys):
+    kaputt = _tmp(ci) / "20261201-000000-aaaaa1"
+    kaputt.mkdir()
+    _alt(kaputt, 10 * TAG)
+    weiter = _tmp(ci) / "20261201-000000-aaaaa2"
+    weiter.mkdir()
+    _alt(weiter, 10 * TAG)
+    echt = os.stat
+
+    def stat_(pfad, *a, **k):
+        if pfad == kaputt.name and k.get("dir_fd") is not None:
+            raise OSError(5, "Eingabe-/Ausgabefehler")
+        return echt(pfad, *a, **k)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ci.os, "stat", stat_)
+        rc = ci.cmd_aufraeumen([])
+    assert rc == 1 and kaputt.exists() and not weiter.exists()
+    assert "aufgeräumt:" in capsys.readouterr().out
 
 
 def test_link_in_tmp_folgt_nicht(ci, tmp_path):
@@ -300,28 +340,74 @@ def test_tmp_als_link_loescht_nichts(ci, tmp_path, capsys):
     assert "tmp ist kein Ordner" in capsys.readouterr().err
 
 
-def test_frischer_ersatz_bleibt(ci, monkeypatch):
-    """Zwischen Prüfung und Löschen ersetzt jemand einen alten Eintrag durch einen frischen gleichen Namens: der
-    frische bleibt (ReviewCodex M2)."""
-    name = "20261201-000000-dddddd"
-    alt = _tmp(ci) / name
-    alt.mkdir()
-    _alt(alt, 10 * TAG)
+def _ersatz_beim_beiseitelegen(ci, mp, name, ersatz, danach=None):
+    """Ersetzt den alten Eintrag `name` unmittelbar vor dem Beiseitelegen durch `ersatz()`; `danach()` läuft direkt
+    nach dem Beiseitelegen (etwa: ein Dritter belegt den Namen)."""
     echt = os.rename
     getauscht = []
 
     def rename(src, dst, *a, **k):
         if src == name and not getauscht:
             getauscht.append(1)
-            echt(alt, _tmp(ci).parent / "anderswo")
-            alt.mkdir()
-            (alt / "neu.txt").write_text("frisch")
+            echt(_tmp(ci) / name, _tmp(ci).parent / "anderswo")
+            ersatz()
+            erg = echt(src, dst, *a, **k)
+            if danach:
+                danach()
+            return erg
         return echt(src, dst, *a, **k)
 
+    mp.setattr(ci.os, "rename", rename)
+    return getauscht
+
+
+def _beiseite(ci):
+    return [p for p in _tmp(ci).iterdir() if p.name.startswith(".studio-ci-weg-")]
+
+
+def test_frische_datei_kommt_zurueck(ci, monkeypatch):
+    """Frischer Ersatz unter dem Namen eines alten Eintrags bleibt (ReviewCodex 30748 M2)."""
+    name = "c3_approval_alt.db"
+    (_tmp(ci) / name).write_text("alt")
+    _alt(_tmp(ci) / name, 10 * TAG)
     with monkeypatch.context() as mp:
-        mp.setattr(ci.os, "rename", rename)
-        assert ci.cmd_aufraeumen([]) == 0
-    assert getauscht and (alt / "neu.txt").read_text() == "frisch"
+        getauscht = _ersatz_beim_beiseitelegen(ci, mp, name, lambda: (_tmp(ci) / name).write_text("frisch"))
+        rc = ci.cmd_aufraeumen([])
+    assert getauscht and rc == 0
+    assert (_tmp(ci) / name).read_text() == "frisch" and not _beiseite(ci)
+
+
+def test_zuruecklegen_ersetzt_nichts(ci, monkeypatch, capsys):
+    """Belegt ein Dritter den Namen, bevor der frische Eintrag zurückkommt, bleiben beide (ReviewCodex 30752 M2a)."""
+    name = "c3_approval_alt2.db"
+    (_tmp(ci) / name).write_text("alt")
+    _alt(_tmp(ci) / name, 10 * TAG)
+    with monkeypatch.context() as mp:
+        getauscht = _ersatz_beim_beiseitelegen(ci, mp, name, lambda: (_tmp(ci) / name).write_text("B"),
+                                               danach=lambda: (_tmp(ci) / name).write_text("C"))
+        rc = ci.cmd_aufraeumen([])
+    assert getauscht and rc == 1
+    assert (_tmp(ci) / name).read_text() == "C"
+    assert [p.read_text() for p in _beiseite(ci)] == ["B"]
+    assert "frischer Eintrag liegt unter tmp/.studio-ci-weg-" in capsys.readouterr().err
+
+
+def test_frischer_ordner_bleibt_erhalten(ci, monkeypatch, capsys):
+    """Einen Ordner kann nichts ersetzungsfrei zurücklegen: Er bleibt beiseite erhalten und wird gemeldet."""
+    name = "20261201-000000-dddddd"
+    (_tmp(ci) / name).mkdir()
+    _alt(_tmp(ci) / name, 10 * TAG)
+
+    def frisch():
+        (_tmp(ci) / name).mkdir()
+        (_tmp(ci) / name / "neu.txt").write_text("frisch")
+
+    with monkeypatch.context() as mp:
+        getauscht = _ersatz_beim_beiseitelegen(ci, mp, name, frisch)
+        rc = ci.cmd_aufraeumen([])
+    assert getauscht and rc == 1
+    assert [(p / "neu.txt").read_text() for p in _beiseite(ci)] == ["frisch"]
+    assert "frischer Eintrag liegt unter tmp/.studio-ci-weg-" in capsys.readouterr().err
 
 
 def test_tmp_getauscht_nach_dem_oeffnen(ci, monkeypatch, tmp_path):

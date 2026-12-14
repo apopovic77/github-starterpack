@@ -338,9 +338,11 @@ class Lock:
             os.close(fd)                            # entfernt oder ersetzt: neu öffnen (gibt die Sperre frei)
 
     def __exit__(self, *a):
-        fcntl.flock(self.fd, fcntl.LOCK_UN)
-        os.close(self.fd)
-        self.fd = None
+        try:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
+            self.fd = None
 
 
 def log(out, msg):
@@ -1326,29 +1328,14 @@ TMP_BLEIBT = {"kein-xdg"}                           # XDG_CONFIG_HOME der Läufe
 _ORDNER_OEFFNEN = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
-def _rechte_ohne_linkfolge(name: str, dfd: int) -> bool:
-    """chmod 0700 am Eintrag `name` in `dfd`, ohne einem Link zu folgen. Kann die Plattform das nicht (Linux kennt
-    kein lchmod), False: dann bleibt der Eintrag stehen und wird gemeldet."""
-    try:
-        os.chmod(name, stat.S_IRWXU, dir_fd=dfd, follow_symlinks=False)
-    except (NotImplementedError, OSError):
-        return False
-    return True
-
-
 def _weg_relativ(dfd: int, name: str, st) -> None:
     """`name` in `dfd` löschen, Ordner rekursiv über Deskriptoren, nie über einen Pfad und nie über einen Link.
-    `st` ist der geprüfte Stand; weicht der geöffnete Ordner ab, wirft es. Schreibgeschützte Ordner bekommen über
-    ihren Deskriptor 0700, unlesbare nur über chmod ohne Linkfolge, sonst wirft es."""
+    `st` ist der geprüfte Stand; weicht der geöffnete Ordner ab, wirft es. Rechte ändert es nur am geöffneten Ordner
+    (fchmod). Ein Ordner, der sich nicht öffnen lässt (etwa Modus 000), bleibt stehen: PermissionError (#6698 M2b)."""
     if not stat.S_ISDIR(st.st_mode):
         os.unlink(name, dir_fd=dfd)
         return
-    try:
-        fd = os.open(name, _ORDNER_OEFFNEN, dir_fd=dfd)
-    except PermissionError:
-        if not _rechte_ohne_linkfolge(name, dfd):
-            raise
-        fd = os.open(name, _ORDNER_OEFFNEN, dir_fd=dfd)
+    fd = os.open(name, _ORDNER_OEFFNEN, dir_fd=dfd)
     try:
         offen = os.fstat(fd)
         if (offen.st_dev, offen.st_ino) != (st.st_dev, st.st_ino):
@@ -1368,11 +1355,26 @@ def _weg_relativ(dfd: int, name: str, st) -> None:
     os.rmdir(name, dir_fd=dfd)
 
 
+def _zuruecklegen(tfd: int, beiseite: str, name: str, st, fehler: list) -> None:
+    """Einen frischen Eintrag, der beim Beiseitelegen mitkam, unter `name` zurücklegen, ohne etwas zu ersetzen
+    (#6698 M2a). Dateien und Links per link (scheitert, wenn `name` inzwischen belegt ist), dann unlink. Für Ordner
+    gibt es keinen ersetzungsfreien Weg: Er bleibt unter `beiseite`, gemeldet mit Ablageort (rc 1)."""
+    if not stat.S_ISDIR(st.st_mode):
+        try:
+            os.link(beiseite, name, src_dir_fd=tfd, dst_dir_fd=tfd, follow_symlinks=False)
+        except OSError:
+            pass
+        else:
+            os.unlink(beiseite, dir_fd=tfd)
+            return
+    fehler.append(f"tmp/{name}: frischer Eintrag liegt unter tmp/{beiseite}")
+
+
 def _tmp_putzen(alt, fehler: list) -> int:
     """Reste in `CI/tmp` (#6698): Lauf-Ordner abgebrochener Läufe und lose Testdateien, mtime älter als
     AUFRAEUMEN_TAGE. Ein Lauf dauert höchstens MAX_TIMEOUT; was so alt ist, gehört keinem laufenden mehr. `tmp` ist
     über einen Deskriptor gebunden; jeder Eintrag wird erst unter einen Zufallsnamen beiseitegelegt und dort geprüft.
-    Ein frischer Ersatz unter dem alten Namen kommt zurück und bleibt."""
+    Ein frischer Ersatz unter dem alten Namen kommt ohne Ersetzen zurück (`_zuruecklegen`)."""
     try:
         tfd = os.open(str(CI / "tmp"), _ORDNER_OEFFNEN)
     except FileNotFoundError:
@@ -1391,6 +1393,9 @@ def _tmp_putzen(alt, fehler: list) -> int:
                 st = os.stat(name, dir_fd=tfd, follow_symlinks=False)
             except FileNotFoundError:
                 continue
+            except OSError as e:
+                fehler.append(f"tmp/{name}: {type(e).__name__}")
+                continue
             if not alt(st.st_mtime):
                 continue
             beiseite = f".studio-ci-weg-{uuid.uuid4().hex}"
@@ -1404,12 +1409,12 @@ def _tmp_putzen(alt, fehler: list) -> int:
             try:
                 jetzt = os.stat(beiseite, dir_fd=tfd, follow_symlinks=False)
                 if (jetzt.st_dev, jetzt.st_ino) != (st.st_dev, st.st_ino) or not alt(jetzt.st_mtime):
-                    os.rename(beiseite, name, src_dir_fd=tfd, dst_dir_fd=tfd)    # frischer Ersatz bleibt
+                    _zuruecklegen(tfd, beiseite, name, jetzt, fehler)
                     continue
                 _weg_relativ(tfd, beiseite, jetzt)
                 n += 1
             except OSError as e:
-                fehler.append(f"tmp/{name}: {type(e).__name__}")
+                fehler.append(f"tmp/{name} (liegt unter tmp/{beiseite}): {type(e).__name__}")
     finally:
         os.close(tfd)
     return n
