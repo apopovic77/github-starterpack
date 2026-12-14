@@ -30,13 +30,18 @@ def ci(tmp_path, monkeypatch):
     m = _laden()
     home = tmp_path / "home"
     for name, pfad in {"HOME": home, "CI": home / "ci", "WS": home / "ci" / "ws", "CACHE": home / "ci" / "cache",
-                       "RUNS": home / "ci" / "runs", "SLOTS": home / "ci" / "slots",
-                       "GENUTZT": home / "ci" / "ws-genutzt"}.items():
+                       "RUNS": home / "ci" / "runs", "SLOTS": home / "ci" / "slots"}.items():
         monkeypatch.setattr(m, name, pfad, raising=False)
+    if hasattr(m, "GENUTZT"):                    # ältere Fassung (Gegenprobe) mit fester Konstante
+        monkeypatch.setattr(m, "GENUTZT", home / "ci" / "ws-genutzt")
     monkeypatch.delenv("STUDIO_CI_WS_GB", raising=False)
     m.ensure_dirs()
-    m.GENUTZT.mkdir(parents=True, exist_ok=True)
+    _marken(m).mkdir(parents=True, exist_ok=True)
     return m
+
+
+def _marken(m) -> Path:
+    return m._genutzt_pfad() if hasattr(m, "_genutzt_pfad") else m.GENUTZT
 
 
 def _alt(pfad: Path, sekunden: float):
@@ -52,7 +57,7 @@ def _bereich(m, name, alter_s, mb=0, marke_s=None):
     _alt(d / "src", alter_s)
     _alt(d, alter_s)
     if marke_s is not None:
-        marke = m.GENUTZT / name
+        marke = _marken(m) / name
         marke.write_bytes(b"1")                  # Nutzung: Marke mit Inhalt, wie genutzt() sie schreibt
         _alt(marke, marke_s)
     return d
@@ -92,18 +97,18 @@ def test_sync_setzt_marke(ci, monkeypatch):
     monkeypatch.chdir(ci.CI)                     # gate_rsync wechselt den Ordner; so kommt er zurück
     with pytest.raises(Exec):
         ci.gate_rsync(["--server", "-logDtprze.iLsfxCIvu", "--delete", ".", "ws/agent-neu"])
-    marke = ci.GENUTZT / "agent-neu"
+    marke = _marken(ci) / "agent-neu"
     assert marke.is_file() and time.time() - marke.stat().st_mtime < 60
 
 
 def test_lauf_setzt_marke(ci):
     d = _bereich(ci, "agent-lauf", 5 * TAG)
     _alt(d, 5 * TAG)
-    (ci.GENUTZT / "agent-lauf").write_bytes(b"1")
-    _alt(ci.GENUTZT / "agent-lauf", 5 * TAG)
+    (_marken(ci) / "agent-lauf").write_bytes(b"1")
+    _alt(_marken(ci) / "agent-lauf", 5 * TAG)
     with pytest.raises(SystemExit):              # Unterordner fehlt: Abbruch nach dem Festhalten der Nutzung
         ci.cmd_run(["agent-lauf", "fehlt", "none", "60", "10", "0", "--", "true"], False)
-    assert time.time() - (ci.GENUTZT / "agent-lauf").stat().st_mtime < 60
+    assert time.time() - (_marken(ci) / "agent-lauf").stat().st_mtime < 60
     assert ci.cmd_aufraeumen([]) == 0
     assert d.exists()
 
@@ -115,7 +120,7 @@ def test_grenze_nimmt_die_aeltesten(ci, monkeypatch):
     c = _bereich(ci, "c-jung", 6 * 3600, mb=1)
     assert ci.cmd_aufraeumen([]) == 0
     assert not a.exists() and b.exists() and c.exists()
-    assert not (ci.GENUTZT / "a-alt").exists()
+    assert not (_marken(ci) / "a-alt").exists()
 
 
 def test_grenze_verschont_eben_genutzte(ci, monkeypatch):
@@ -139,9 +144,9 @@ def test_loeschfehler_wird_gemeldet(ci, capsys):
 
 
 def test_verwaiste_marke_geht(ci):
-    (ci.GENUTZT / "weg").touch()
+    (_marken(ci) / "weg").touch()
     assert ci.cmd_aufraeumen([]) == 0
-    assert not (ci.GENUTZT / "weg").exists()
+    assert not (_marken(ci) / "weg").exists()
 
 
 def test_cache_bleibt_vierzehn_tage(ci):
@@ -167,7 +172,7 @@ def test_gehaltene_sperre_schuetzt(ci):
     finally:
         os.close(fd)
     assert ci.cmd_aufraeumen([]) == 0
-    assert not d.exists() and not (ci.GENUTZT / "agent-belegt").exists()
+    assert not d.exists() and not (_marken(ci) / "agent-belegt").exists()
 
 
 def test_loeschen_unter_exklusiver_sperre(ci, monkeypatch):
@@ -212,7 +217,7 @@ def test_lauf_haelt_sperre(ci):
     try:
         with pytest.raises(SystemExit):
             ci.cmd_run(["agent-laeuft", "fehlt", "none", "60", "10", "0", "--", "true"], False)
-        _alt(ci.GENUTZT / "agent-laeuft", 5 * TAG)
+        _alt(_marken(ci) / "agent-laeuft", 5 * TAG)
         _alt(d, 5 * TAG)
         assert ci.cmd_aufraeumen([]) == 0 and d.exists()
     finally:
@@ -226,7 +231,7 @@ def test_marke_als_link_folgt_nicht(ci, tmp_path):
     _alt(fremd, 10 * TAG)
     vorher = fremd.stat().st_mtime
     d = _bereich(ci, "agent-link", 5 * TAG)
-    (ci.GENUTZT / "agent-link").symlink_to(fremd)
+    (_marken(ci) / "agent-link").symlink_to(fremd)
     with pytest.raises(SystemExit):
         ci.genutzt("agent-link")
     assert ci.cmd_aufraeumen([]) == 1             # Marke ist ein Link: gemeldet, nichts gelöscht
@@ -237,8 +242,8 @@ def test_markenordner_als_link(ci, tmp_path):
     fremd = tmp_path / "fremd"
     fremd.mkdir()
     (fremd / "wichtig").write_text("x")
-    shutil.rmtree(ci.GENUTZT)
-    ci.GENUTZT.symlink_to(fremd)
+    shutil.rmtree(_marken(ci))
+    _marken(ci).symlink_to(fremd)
     with pytest.raises(SystemExit):
         ci.cmd_aufraeumen([])
     assert (fremd / "wichtig").read_text() == "x"
@@ -267,7 +272,7 @@ def test_frisch_nach_sortierung_haelt_rest_nicht_auf(ci, monkeypatch):
 def test_marke_als_hardlink_schreibt_nicht_fremd(ci, tmp_path):
     fremd = tmp_path / "fremd.txt"
     fremd.write_text("abc")
-    os.link(fremd, ci.GENUTZT / "agent-hart")
+    os.link(fremd, _marken(ci) / "agent-hart")
     _bereich(ci, "agent-hart", 0)
     with pytest.raises(SystemExit):
         ci.genutzt("agent-hart")
@@ -280,14 +285,14 @@ def test_fifo_als_marke_haengt_nicht(ci):
     def abbruch(*_a):
         raise TimeoutError("Aufräumen hängt")
     alt = signal.signal(signal.SIGALRM, abbruch)
-    os.mkfifo(ci.GENUTZT / "weg")
+    os.mkfifo(_marken(ci) / "weg")
     signal.alarm(5)
     try:
         assert ci.cmd_aufraeumen([]) == 1        # gemeldet, nicht still entfernt
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, alt)
-    assert (ci.GENUTZT / "weg").exists()
+    assert (_marken(ci) / "weg").exists()
 
 
 def test_ci_als_link_legt_im_ziel_nichts_an(ci, tmp_path):
@@ -301,10 +306,39 @@ def test_ci_als_link_legt_im_ziel_nichts_an(ci, tmp_path):
 
 
 def test_putzen_loescht_nie_ohne_sperre(ci, monkeypatch):
-    (ci.GENUTZT / "weg").write_bytes(b"1")
+    (_marken(ci) / "weg").write_bytes(b"1")
 
     def eio(*_a, **_k):
         raise OSError(5, "Ein-/Ausgabefehler")
     monkeypatch.setattr(ci, "_marke", eio)
     assert ci.cmd_aufraeumen([]) == 1
-    assert (ci.GENUTZT / "weg").exists()
+    assert (_marken(ci) / "weg").exists()
+
+
+# ---- ReviewCodex zu #37 @ b0383dd6: Marke zwischen open und fstat entfernt
+
+
+@pytest.mark.parametrize("vorher", [True, False])
+def test_marke_eben_entfernt_wird_neu_geoeffnet(ci, monkeypatch, vorher):
+    """Ein Aufräumer entfernt die Marke zwischen open und dem ersten fstat (st_nlink 0): neu öffnen, nicht ablehnen.
+    vorher=False: erster Sync, die Marke entsteht eben erst und wird sofort geputzt."""
+    if vorher:
+        (_marken(ci) / "agent-wechsel").write_bytes(b"1")
+    echt = os.open
+    schon = []
+
+    def oeffnen(pfad, *a, **k):
+        fd = echt(pfad, *a, **k)
+        if pfad == "agent-wechsel" and not schon:
+            schon.append(1)
+            os.unlink(pfad, dir_fd=k["dir_fd"])     # der Aufräumer war schneller
+        return fd
+    with monkeypatch.context() as m:              # nur os.open ersetzen; die Pfade der Fixture bleiben
+        m.setattr(ci.os, "open", oeffnen)
+        fd = ci.genutzt("agent-wechsel")
+    try:
+        st = os.fstat(fd)
+        assert st.st_nlink == 1 and (_marken(ci) / "agent-wechsel").stat().st_ino == st.st_ino
+        assert (_marken(ci) / "agent-wechsel").read_bytes() == b"1"
+    finally:
+        os.close(fd)
