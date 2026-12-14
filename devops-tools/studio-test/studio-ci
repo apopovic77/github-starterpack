@@ -40,6 +40,16 @@ WS = CI / "ws"
 CACHE = CI / "cache"
 RUNS = CI / "runs"
 SLOTS = CI / "slots"
+# Aufräumen (Cloud-release 0db191d8, studio-Systemplatte 14.12.2026): Der Client benennt den Arbeitsbereich nach
+# <agent>-<ordnername>, jeder neue Worktree-Name ist also ein eigener voller Arbeitsbereich (an diesem Tag 326 neue,
+# rund 22 GB). Die letzte Nutzung steht außerhalb des Arbeitsbereichs, weil rsync --delete darin aufräumt und das
+# mtime des Ordners tiefe Änderungen nicht zeigt. Einen gemeinsamen Arbeitsbereich je Agent und Repo gibt es bewusst
+# nicht: Gegenproben laufen aus zwei Worktrees gleichzeitig (alt gegen neu) und würden sich überschreiben.
+GENUTZT = CI / "ws-genutzt"
+AUFRAEUMEN_TAGE = 3              # Läufe und Arbeitsbereiche ohne Nutzung
+CACHE_TAGE = 14                  # venv- und node-Caches ohne Nutzung
+WS_GRENZE_GB_VORGABE = 40.0      # alle Arbeitsbereiche zusammen, darüber gehen die am längsten ungenutzten
+WS_SCHONFRIST_S = 2 * 3600       # ein eben genutzter Arbeitsbereich bleibt auch über der Grenze
 MAX_SLOTS = int(os.environ.get("STUDIO_CI_SLOTS", "3"))
 NICE = int(os.environ.get("STUDIO_CI_NICE", "10"))
 MAX_TIMEOUT = 30 * 60
@@ -142,8 +152,15 @@ def mit_vorrang(cmd):
 
 
 def ensure_dirs():
-    for d in (WS, CACHE / "venv", CACHE / "node", RUNS, SLOTS):
+    for d in (WS, CACHE / "venv", CACHE / "node", RUNS, SLOTS, GENUTZT):
         d.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+
+def genutzt(name: str) -> None:
+    """Letzte Nutzung eines Arbeitsbereichs festhalten (Sync und Lauf), als mtime einer Marke außerhalb von ihm."""
+    marke = GENUTZT / name
+    marke.touch(mode=0o600)
+    os.utime(marke)
 
 
 # --------------------------------------------------------------------------- Gate
@@ -191,6 +208,7 @@ def gate_rsync(args):
         die(f"rsync: Option nicht erlaubt: {a}")
     ensure_dirs()
     (WS / m.group(1)).mkdir(exist_ok=True, mode=0o700)
+    genutzt(m.group(1))
     rsync = first_existing(RSYNC_CANDIDATES)
     os.chdir(CI)
     os.execv(rsync, [rsync] + args[:-1] + [dest + "/"])
@@ -795,6 +813,8 @@ def cmd_run(args, from_gate):
     wait_max = min(int(wait_max), 1800)
     ensure_dirs()
     root = WS / ws
+    if root.is_dir():
+        genutzt(ws)
     workdir = (root / sub).resolve()
     if not str(workdir).startswith(str(root.resolve())) or not workdir.is_dir():
         die(f"run: Ordner {sub} fehlt im Arbeitsbereich")
@@ -1050,21 +1070,93 @@ def cmd_ping(_args):
     return 0
 
 
+def _zuletzt_genutzt(d: Path) -> float:
+    """Spätere von Marke (Sync, Lauf) und mtime des Ordners; Arbeitsbereiche von vor der Marke haben nur das mtime."""
+    try:
+        marke = (GENUTZT / d.name).stat().st_mtime
+    except FileNotFoundError:
+        marke = 0.0
+    return max(marke, d.stat().st_mtime)
+
+
+def _belegt(d: Path) -> int:
+    """Belegter Platz in Bytes, ohne Links zu folgen. Ein unlesbarer Teil wirft: dann gilt die Grenze als unbekannt."""
+    def fehler(e):
+        raise e
+    n = 0
+    for wurzel, _ordner, dateien in os.walk(d, onerror=fehler):
+        for name in dateien:
+            n += os.lstat(os.path.join(wurzel, name)).st_blocks * 512
+    return n
+
+
+def _ws_grenze() -> float:
+    roh = os.environ.get("STUDIO_CI_WS_GB", "")
+    try:
+        return max(float(roh), 1.0) if roh else WS_GRENZE_GB_VORGABE
+    except ValueError:
+        die("STUDIO_CI_WS_GB: Zahl in GB")
+
+
+def _entfernen(d: Path, fehler: list, marke: bool) -> int:
+    """Ordner löschen; ein Fehler wird gezählt und gemeldet, nie verschluckt. 1 wenn ganz entfernt."""
+    try:
+        shutil.rmtree(d)
+    except OSError as e:
+        fehler.append(f"{d.parent.name}/{d.name}: {type(e).__name__}")
+        return 0
+    if marke:
+        (GENUTZT / d.name).unlink(missing_ok=True)
+    return 1
+
+
 def cmd_aufraeumen(_args):
-    """Läufe älter als 7 Tage, Caches 14 Tage ohne Nutzung, Arbeitsbereiche 14 Tage ohne Sync."""
+    """Läufe und Arbeitsbereiche nach AUFRAEUMEN_TAGE ohne Nutzung, Caches nach CACHE_TAGE. Liegen die übrigen
+    Arbeitsbereiche zusammen über STUDIO_CI_WS_GB (Vorgabe WS_GRENZE_GB_VORGABE), gehen die am längsten ungenutzten,
+    bis die Grenze hält, nie einer aus den letzten WS_SCHONFRIST_S. Ein Fehler beim Löschen endet mit rc 1."""
     now = time.time()
     n = 0
+    fehler: list = []
     for p in RUNS.glob("*"):
-        if now - p.stat().st_mtime > 7 * 86400:
+        if now - p.stat().st_mtime > AUFRAEUMEN_TAGE * 86400:
             p.unlink(missing_ok=True)
             n += 1
-    for base in (CACHE / "venv", CACHE / "node", WS):
+    for base in (CACHE / "venv", CACHE / "node"):
         for d in base.iterdir() if base.exists() else []:
-            if d.is_dir() and now - d.stat().st_atime > 14 * 86400 and now - d.stat().st_mtime > 14 * 86400:
-                shutil.rmtree(d, ignore_errors=True)
+            if (d.is_dir() and now - d.stat().st_atime > CACHE_TAGE * 86400
+                    and now - d.stat().st_mtime > CACHE_TAGE * 86400):
+                n += _entfernen(d, fehler, marke=False)
+    rest = []
+    for d in WS.iterdir() if WS.exists() else []:
+        if not d.is_dir() or d.is_symlink():
+            continue
+        if time.time() - _zuletzt_genutzt(d) > AUFRAEUMEN_TAGE * 86400:
+            n += _entfernen(d, fehler, marke=True)
+        else:
+            rest.append(d)
+    grenze = _ws_grenze() * 1e9
+    try:
+        groessen = {d: _belegt(d) for d in rest}
+    except OSError as e:
+        fehler.append(f"ws: Größe nicht messbar ({type(e).__name__})")
+        groessen = None
+    gesamt = sum(groessen.values()) if groessen is not None else None
+    if gesamt is not None and gesamt > grenze:
+        for d in sorted(rest, key=_zuletzt_genutzt):
+            if gesamt <= grenze or time.time() - _zuletzt_genutzt(d) < WS_SCHONFRIST_S:
+                break
+            if _entfernen(d, fehler, marke=True):
+                gesamt -= groessen[d]
                 n += 1
+    for m in GENUTZT.iterdir() if GENUTZT.exists() else []:
+        if not (WS / m.name).is_dir():
+            m.unlink(missing_ok=True)
     print(f"aufgeräumt: {n}")
-    return 0
+    print(json.dumps({"ws_gb": None if gesamt is None else round(gesamt / 1e9, 2),
+                      "grenze_gb": round(grenze / 1e9, 2), "fehler": len(fehler)}))
+    for f in fehler[:50]:
+        print(f"nicht aufgeräumt: {f}", file=sys.stderr)
+    return 1 if fehler else 0
 
 
 def main(argv, from_gate=False):
