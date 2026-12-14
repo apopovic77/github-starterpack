@@ -17,6 +17,7 @@ Grenzen je Lauf: Zeit höchstens MAX_TIMEOUT (rc 124). Speicher aller Prozesse d
 STUDIO_CI_SPEICHER_GB, Vorgabe 8, gekappt auf 16 (rc 123, #4720). Die Speichergrenze setzt nur die Umgebung
 des Zwangsbefehls in authorized_keys, nicht der Aufrufer.
 """
+import errno
 import fcntl
 import fnmatch
 import hashlib
@@ -153,11 +154,12 @@ def mit_vorrang(cmd):
 
 
 def ensure_dirs():
-    for d in (WS, CACHE / "venv", CACHE / "node", RUNS, SLOTS, GENUTZT):
-        d.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for d in (CI, WS, GENUTZT):
+    """Ordner der Reihe nach anlegen; vor jedem prüfen, dass er kein Link ist (#37 M2b: sonst entstünden die Ordner
+    darunter im Ziel des Links)."""
+    for d in (CI, WS, CACHE, CACHE / "venv", CACHE / "node", RUNS, SLOTS, GENUTZT):
         if d.is_symlink():
             die(f"{d.name} ist ein Link")
+        d.mkdir(parents=d == CI, exist_ok=True, mode=0o700)
 
 
 def _genutzt_ordner() -> int:
@@ -171,20 +173,32 @@ def _marke(name: str, art: int, warten: bool = True):
     ordner = _genutzt_ordner()
     try:
         while True:
-            fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=ordner)
+            # O_NONBLOCK: eine FIFO an dieser Stelle blockiert das Öffnen nicht; sie wird gleich abgelehnt.
+            fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=ordner)
             try:
+                datei = os.fstat(fd)
+                if not stat.S_ISREG(datei.st_mode) or datei.st_nlink != 1:
+                    # Nur eine eigene reguläre Datei ist eine Marke (#37: keine FIFO, kein Hardlink auf Fremdes).
+                    raise OSError(errno.EINVAL, "Marke ist keine eigene Datei")
                 fcntl.flock(fd, art if warten else art | fcntl.LOCK_NB)
                 pfad = os.stat(name, dir_fd=ordner, follow_symlinks=False)
+                datei = os.fstat(fd)
             except BlockingIOError:
                 os.close(fd)
                 return None
             except FileNotFoundError:
                 os.close(fd)
-                continue
-            datei = os.fstat(fd)
-            if (pfad.st_dev, pfad.st_ino) == (datei.st_dev, datei.st_ino) and stat.S_ISREG(datei.st_mode):
-                return fd
-            os.close(fd)
+                continue                            # eben entfernt: neu anlegen
+            except BaseException:
+                os.close(fd)
+                raise
+            if (pfad.st_dev, pfad.st_ino) != (datei.st_dev, datei.st_ino):
+                os.close(fd)
+                continue                            # Name zeigt inzwischen auf eine andere Datei: neu
+            if datei.st_nlink != 1:
+                os.close(fd)
+                raise OSError(errno.EINVAL, "Marke ist keine eigene Datei")
+            return fd
     finally:
         os.close(ordner)
 
@@ -1198,7 +1212,8 @@ def _bereich_weg(d: Path, noch_weg, fehler: list) -> int:
 
 
 def _marken_putzen(fehler: list) -> None:
-    """Marken ohne Arbeitsbereich entfernen, jede unter ihrer Sperre; eine Marke, die ein Link ist, nur selbst."""
+    """Marken ohne Arbeitsbereich entfernen, jede unter ihrer Sperre. Was sich nicht als Marke sperren lässt (Link,
+    FIFO, Hardlink, Lesefehler), bleibt stehen und wird gemeldet (rc 1); gelöscht wird nie ohne Sperre (#37 M1)."""
     ordner = _genutzt_ordner()
     try:
         namen = os.listdir(ordner)
@@ -1209,8 +1224,8 @@ def _marken_putzen(fehler: list) -> None:
             continue
         try:
             fd = _marke(name, fcntl.LOCK_EX, warten=False)
-        except OSError:
-            _marke_loeschen(name)                   # Link oder Fremdes: nur der Eintrag selbst geht
+        except OSError as e:
+            fehler.append(f"ws-genutzt/{name}: {type(e).__name__}")
             continue
         if fd is None:
             continue

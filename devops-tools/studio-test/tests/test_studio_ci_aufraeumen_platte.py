@@ -259,3 +259,52 @@ def test_frisch_nach_sortierung_haelt_rest_nicht_auf(ci, monkeypatch):
     monkeypatch.setattr(ci, "sorted", sortieren, raising=False)
     assert ci.cmd_aufraeumen([]) == 0
     assert a.exists() and not b.exists() and not c.exists()
+
+
+# ---- ReviewCodex zu #37 @ 7b0b35e4: Hardlink, FIFO, Reihenfolge in ensure_dirs, Putzen ohne Sperre
+
+
+def test_marke_als_hardlink_schreibt_nicht_fremd(ci, tmp_path):
+    fremd = tmp_path / "fremd.txt"
+    fremd.write_text("abc")
+    os.link(fremd, ci.GENUTZT / "agent-hart")
+    _bereich(ci, "agent-hart", 0)
+    with pytest.raises(SystemExit):
+        ci.genutzt("agent-hart")
+    assert fremd.read_text() == "abc"
+
+
+def test_fifo_als_marke_haengt_nicht(ci):
+    import signal
+
+    def abbruch(*_a):
+        raise TimeoutError("Aufräumen hängt")
+    alt = signal.signal(signal.SIGALRM, abbruch)
+    os.mkfifo(ci.GENUTZT / "weg")
+    signal.alarm(5)
+    try:
+        assert ci.cmd_aufraeumen([]) == 1        # gemeldet, nicht still entfernt
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, alt)
+    assert (ci.GENUTZT / "weg").exists()
+
+
+def test_ci_als_link_legt_im_ziel_nichts_an(ci, tmp_path):
+    fremd = tmp_path / "fremd"
+    fremd.mkdir()
+    shutil.rmtree(ci.CI)
+    ci.CI.symlink_to(fremd)
+    with pytest.raises(SystemExit):
+        ci.ensure_dirs()
+    assert list(fremd.iterdir()) == []
+
+
+def test_putzen_loescht_nie_ohne_sperre(ci, monkeypatch):
+    (ci.GENUTZT / "weg").write_bytes(b"1")
+
+    def eio(*_a, **_k):
+        raise OSError(5, "Ein-/Ausgabefehler")
+    monkeypatch.setattr(ci, "_marke", eio)
+    assert ci.cmd_aufraeumen([]) == 1
+    assert (ci.GENUTZT / "weg").exists()
