@@ -17,6 +17,7 @@ Grenzen je Lauf: Zeit höchstens MAX_TIMEOUT (rc 124). Speicher aller Prozesse d
 STUDIO_CI_SPEICHER_GB, Vorgabe 8, gekappt auf 16 (rc 123, #4720). Die Speichergrenze setzt nur die Umgebung
 des Zwangsbefehls in authorized_keys, nicht der Aufrufer.
 """
+import errno
 import fcntl
 import fnmatch
 import hashlib
@@ -27,6 +28,7 @@ import resource
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -40,6 +42,16 @@ WS = CI / "ws"
 CACHE = CI / "cache"
 RUNS = CI / "runs"
 SLOTS = CI / "slots"
+# Aufräumen (Cloud-release 0db191d8, studio-Systemplatte 14.12.2026): Der Client benennt den Arbeitsbereich nach
+# <agent>-<ordnername>, jeder neue Worktree-Name ist also ein eigener voller Arbeitsbereich (an diesem Tag 326 neue,
+# rund 22 GB). Die letzte Nutzung steht als Marke unter CI/ws-genutzt (_genutzt_pfad, folgt CI), außerhalb des
+# Arbeitsbereichs, weil rsync --delete darin aufräumt und das mtime des Ordners tiefe Änderungen nicht zeigt. Einen
+# gemeinsamen Arbeitsbereich je Agent und Repo gibt es bewusst nicht: Gegenproben laufen aus zwei Worktrees
+# gleichzeitig (alt gegen neu) und würden sich überschreiben.
+AUFRAEUMEN_TAGE = 3              # Läufe und Arbeitsbereiche ohne Nutzung
+CACHE_TAGE = 14                  # venv- und node-Caches ohne Nutzung
+WS_GRENZE_GB_VORGABE = 40.0      # alle Arbeitsbereiche zusammen, darüber gehen die am längsten ungenutzten
+WS_SCHONFRIST_S = 2 * 3600       # ein eben genutzter Arbeitsbereich bleibt auch über der Grenze
 MAX_SLOTS = int(os.environ.get("STUDIO_CI_SLOTS", "3"))
 NICE = int(os.environ.get("STUDIO_CI_NICE", "10"))
 MAX_TIMEOUT = 30 * 60
@@ -142,8 +154,89 @@ def mit_vorrang(cmd):
 
 
 def ensure_dirs():
-    for d in (WS, CACHE / "venv", CACHE / "node", RUNS, SLOTS):
-        d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    """Ordner der Reihe nach anlegen; vor jedem prüfen, dass er kein Link ist (#37 M2b: sonst entstünden die Ordner
+    darunter im Ziel des Links)."""
+    for d in (CI, WS, CACHE, CACHE / "venv", CACHE / "node", RUNS, SLOTS, _genutzt_pfad()):
+        if d.is_symlink():
+            die(f"{d.name} ist ein Link")
+        d.mkdir(parents=d == CI, exist_ok=True, mode=0o700)
+
+
+def _genutzt_pfad() -> Path:
+    return CI / "ws-genutzt"
+
+
+def _genutzt_ordner() -> int:
+    return os.open(str(_genutzt_pfad()), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def _marke_pruefen(fd: int, name: str, ordner: int, art: int, warten: bool) -> str:
+    """"ok", "neu" (eben entfernt oder ersetzt: neu öffnen) oder "belegt". Nur eine eigene reguläre Datei ist eine
+    Marke (#37: keine FIFO, kein Hardlink auf Fremdes); st_nlink 0 heißt, ein Aufräumer hat sie gerade entfernt."""
+    datei = os.fstat(fd)
+    if not stat.S_ISREG(datei.st_mode) or datei.st_nlink > 1:
+        raise OSError(errno.EINVAL, "Marke ist keine eigene Datei")
+    if datei.st_nlink == 0:
+        return "neu"
+    try:
+        fcntl.flock(fd, art if warten else art | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return "belegt"
+    try:
+        pfad = os.stat(name, dir_fd=ordner, follow_symlinks=False)
+    except FileNotFoundError:
+        return "neu"
+    datei = os.fstat(fd)
+    if datei.st_nlink == 0 or (pfad.st_dev, pfad.st_ino) != (datei.st_dev, datei.st_ino):
+        return "neu"
+    if datei.st_nlink != 1:
+        raise OSError(errno.EINVAL, "Marke ist keine eigene Datei")
+    return "ok"
+
+
+def _marke(name: str, art: int, warten: bool = True):
+    """Marke von `name` ohne Linkfolge öffnen und sperren (#37 M1/M2): geteilt für Sync und Lauf, exklusiv für den
+    Aufräumer. Hat ein Aufräumer sie eben entfernt oder zeigt der Name auf eine andere Datei, wird neu geöffnet.
+    None, wenn belegt (nur warten=False). Ein Link, eine FIFO oder ein Hardlink wirft."""
+    ordner = _genutzt_ordner()
+    try:
+        while True:
+            # O_NONBLOCK: eine FIFO an dieser Stelle blockiert das Öffnen nicht; sie wird gleich abgelehnt.
+            fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=ordner)
+            try:
+                stand = _marke_pruefen(fd, name, ordner, art, warten)
+            except BaseException:
+                os.close(fd)
+                raise
+            if stand == "ok":
+                return fd
+            os.close(fd)
+            if stand == "belegt":
+                return None
+    finally:
+        os.close(ordner)
+
+
+def _marke_loeschen(name: str) -> None:
+    ordner = _genutzt_ordner()
+    try:
+        os.unlink(name, dir_fd=ordner)              # unlink folgt keinem Link
+    except FileNotFoundError:
+        pass
+    finally:
+        os.close(ordner)
+
+
+def genutzt(name: str) -> int:
+    """Nutzung festhalten (Inhalt und mtime der Marke) und die Marke geteilt sperren. Der Aufrufer hält den fd, solange
+    er den Arbeitsbereich nutzt; der Aufräumer überspringt ihn so lange. Eine leere Marke legt nur der Aufräumer an."""
+    try:
+        fd = _marke(name, fcntl.LOCK_SH)
+        os.pwrite(fd, b"1", 0)
+        os.utime(fd)
+    except OSError as e:
+        die(f"Marke für {name} nicht nutzbar ({type(e).__name__})")
+    return fd
 
 
 # --------------------------------------------------------------------------- Gate
@@ -190,7 +283,9 @@ def gate_rsync(args):
             continue
         die(f"rsync: Option nicht erlaubt: {a}")
     ensure_dirs()
+    sperre = genutzt(m.group(1))                    # vor dem Anlegen: ein laufender Aufräumer ist dann fertig
     (WS / m.group(1)).mkdir(exist_ok=True, mode=0o700)
+    os.set_inheritable(sperre, True)                # rsync hält die Sperre bis zu seinem Ende (#37 M1)
     rsync = first_existing(RSYNC_CANDIDATES)
     os.chdir(CI)
     os.execv(rsync, [rsync] + args[:-1] + [dest + "/"])
@@ -795,6 +890,8 @@ def cmd_run(args, from_gate):
     wait_max = min(int(wait_max), 1800)
     ensure_dirs()
     root = WS / ws
+    # Die Sperre gilt für den ganzen Lauf, mit --detach im Kindprozess (geerbt beim fork), bis der Prozess endet.
+    sperre = genutzt(ws) if root.is_dir() and not root.is_symlink() else None  # noqa: F841
     workdir = (root / sub).resolve()
     if not str(workdir).startswith(str(root.resolve())) or not workdir.is_dir():
         die(f"run: Ordner {sub} fehlt im Arbeitsbereich")
@@ -1050,21 +1147,163 @@ def cmd_ping(_args):
     return 0
 
 
+def _marke_zeit(st) -> float:
+    """Nur eine Marke mit Inhalt zählt als Nutzung; eine leere legt der Aufräumer beim Sperren an."""
+    return st.st_mtime if st is not None and stat.S_ISREG(st.st_mode) and st.st_size > 0 else 0.0
+
+
+def _zuletzt_genutzt(d: Path) -> float:
+    """Spätere von Marke (Sync, Lauf) und mtime des Ordners; Arbeitsbereiche von vor der Marke haben nur das mtime.
+    Ist der Ordner weg, gilt er als eben genutzt und bleibt außen vor."""
+    try:
+        marke = (_genutzt_pfad() / d.name).lstat()
+    except FileNotFoundError:
+        marke = None
+    try:
+        return max(_marke_zeit(marke), d.lstat().st_mtime)
+    except FileNotFoundError:
+        return time.time()
+
+
+def _belegt(d: Path) -> int:
+    """Belegter Platz in Bytes, ohne Links zu folgen. Eine während der Messung verschwundene Datei hat keinen Platz
+    mehr; jeder andere Fehler wirft, dann gilt die Grenze als unbekannt."""
+    def fehler(e):
+        raise e
+    n = 0
+    for wurzel, _ordner, dateien in os.walk(d, onerror=fehler):
+        for name in dateien:
+            try:
+                n += os.lstat(os.path.join(wurzel, name)).st_blocks * 512
+            except FileNotFoundError:
+                continue
+    return n
+
+
+def _ws_grenze() -> float:
+    roh = os.environ.get("STUDIO_CI_WS_GB", "")
+    try:
+        return max(float(roh), 1.0) if roh else WS_GRENZE_GB_VORGABE
+    except ValueError:
+        die("STUDIO_CI_WS_GB: Zahl in GB")
+
+
+def _cache_weg(d: Path, fehler: list) -> int:
+    try:
+        shutil.rmtree(d)
+    except OSError as e:
+        fehler.append(f"{d.parent.name}/{d.name}: {type(e).__name__}")
+        return 0
+    return 1
+
+
+def _bereich_weg(d: Path, noch_weg, fehler: list) -> int:
+    """Unter der exklusiven Sperre der Marke neu messen und löschen (#37 M1). Hält ein Sync oder Lauf die Marke, oder
+    zeigt die frisch gelesene Nutzung, dass er nicht mehr weg soll (`noch_weg`), bleibt er. 1, wenn gelöscht."""
+    try:
+        fd = _marke(d.name, fcntl.LOCK_EX, warten=False)
+    except OSError as e:
+        fehler.append(f"ws/{d.name}: Marke {type(e).__name__}")
+        return 0
+    if fd is None:
+        return 0
+    try:
+        try:
+            ordner = d.lstat()
+        except FileNotFoundError:
+            return 0
+        if not stat.S_ISDIR(ordner.st_mode) or not noch_weg(max(_marke_zeit(os.fstat(fd)), ordner.st_mtime)):
+            return 0
+        try:
+            shutil.rmtree(d)
+        except OSError as e:
+            fehler.append(f"ws/{d.name}: {type(e).__name__}")
+            return 0
+        _marke_loeschen(d.name)                     # noch unter der Sperre; ein wartender Sync legt sie neu an
+        return 1
+    finally:
+        os.close(fd)
+
+
+def _marken_putzen(fehler: list) -> None:
+    """Marken ohne Arbeitsbereich entfernen, jede unter ihrer Sperre. Was sich nicht als Marke sperren lässt (Link,
+    FIFO, Hardlink, Lesefehler), bleibt stehen und wird gemeldet (rc 1); gelöscht wird nie ohne Sperre (#37 M1)."""
+    ordner = _genutzt_ordner()
+    try:
+        namen = os.listdir(ordner)
+    finally:
+        os.close(ordner)
+    for name in namen:
+        if (WS / name).is_dir() and not (WS / name).is_symlink():
+            continue
+        try:
+            fd = _marke(name, fcntl.LOCK_EX, warten=False)
+        except OSError as e:
+            fehler.append(f"ws-genutzt/{name}: {type(e).__name__}")
+            continue
+        if fd is None:
+            continue
+        try:
+            if not ((WS / name).is_dir() and not (WS / name).is_symlink()):
+                _marke_loeschen(name)
+        finally:
+            os.close(fd)
+
+
 def cmd_aufraeumen(_args):
-    """Läufe älter als 7 Tage, Caches 14 Tage ohne Nutzung, Arbeitsbereiche 14 Tage ohne Sync."""
+    """Läufe und Arbeitsbereiche nach AUFRAEUMEN_TAGE ohne Nutzung, Caches nach CACHE_TAGE. Liegen die übrigen
+    Arbeitsbereiche zusammen über STUDIO_CI_WS_GB (Vorgabe WS_GRENZE_GB_VORGABE), gehen die am längsten ungenutzten,
+    bis die Grenze hält, nie einer aus den letzten WS_SCHONFRIST_S. Ein Fehler beim Löschen endet mit rc 1."""
+    ensure_dirs()                                   # bricht ab, wenn ci, ws oder ws-genutzt ein Link ist (#37 M2)
     now = time.time()
     n = 0
+    fehler: list = []
     for p in RUNS.glob("*"):
-        if now - p.stat().st_mtime > 7 * 86400:
+        if now - p.stat().st_mtime > AUFRAEUMEN_TAGE * 86400:
             p.unlink(missing_ok=True)
             n += 1
-    for base in (CACHE / "venv", CACHE / "node", WS):
+    for base in (CACHE / "venv", CACHE / "node"):
         for d in base.iterdir() if base.exists() else []:
-            if d.is_dir() and now - d.stat().st_atime > 14 * 86400 and now - d.stat().st_mtime > 14 * 86400:
-                shutil.rmtree(d, ignore_errors=True)
+            if (d.is_dir() and now - d.stat().st_atime > CACHE_TAGE * 86400
+                    and now - d.stat().st_mtime > CACHE_TAGE * 86400):
+                n += _cache_weg(d, fehler)
+
+    def alt(t):
+        return time.time() - t > AUFRAEUMEN_TAGE * 86400
+
+    def ausser_schonfrist(t):
+        return time.time() - t >= WS_SCHONFRIST_S
+    rest = []
+    for d in sorted(WS.iterdir()) if WS.exists() else []:
+        if not d.is_dir() or d.is_symlink():
+            continue
+        if alt(_zuletzt_genutzt(d)) and _bereich_weg(d, alt, fehler):
+            n += 1
+        else:
+            rest.append(d)
+    grenze = _ws_grenze() * 1e9
+    try:
+        groessen = {d: _belegt(d) for d in rest}
+    except OSError as e:
+        fehler.append(f"ws: Größe nicht messbar ({type(e).__name__})")
+        groessen = None
+    gesamt = sum(groessen.values()) if groessen is not None else None
+    if gesamt is not None and gesamt > grenze:
+        for d in sorted(rest, key=_zuletzt_genutzt):
+            if gesamt <= grenze:
+                break
+            if not ausser_schonfrist(_zuletzt_genutzt(d)):
+                continue                            # eben genutzt (auch nach dem Sortieren), der nächste zählt (#37 M3)
+            if _bereich_weg(d, ausser_schonfrist, fehler):
+                gesamt -= groessen[d]
                 n += 1
+    _marken_putzen(fehler)
     print(f"aufgeräumt: {n}")
-    return 0
+    print(json.dumps({"ws_gb": None if gesamt is None else round(gesamt / 1e9, 2),
+                      "grenze_gb": round(grenze / 1e9, 2), "fehler": len(fehler)}))
+    for f in fehler[:50]:
+        print(f"nicht aufgeräumt: {f}", file=sys.stderr)
+    return 1 if fehler else 0
 
 
 def main(argv, from_gate=False):

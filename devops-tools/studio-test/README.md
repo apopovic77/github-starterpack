@@ -276,8 +276,19 @@ Auslagern auf mac, wenn zwei Suiten gleichzeitig liefen.
 - **Node:** `npm ci` je Hash von `package.json` und `package-lock.json` unter `~/ci/cache/node/`.
   Der Arbeitsbereich bekommt einen APFS-Klon (`cp -c`), sofort und ohne Platzbedarf. Lokale
   `file:`-Abhängigkeiten (etwa `vendor/*.tgz`) kommen mit und zählen zum Cache-Schlüssel.
-- `studio-ci aufraeumen` löscht Läufe nach 7 Tagen sowie Caches und Arbeitsbereiche nach 14 Tagen
-  ohne Nutzung.
+- `studio-ci aufraeumen` löscht Läufe und Arbeitsbereiche nach 3 Tagen ohne Nutzung, Caches nach
+  14 Tagen. Die Nutzung eines Arbeitsbereichs (Sync oder Lauf) steht als Marke unter `~/ci/ws-genutzt/`,
+  außerhalb des Arbeitsbereichs, weil rsync `--delete` darin aufräumt. Liegen die übrigen Arbeitsbereiche
+  zusammen über `STUDIO_CI_WS_GB` (Vorgabe 40), gehen die am längsten ungenutzten, bis die Grenze hält,
+  nie einer aus den letzten 2 Stunden. Ein Fehler beim Löschen endet mit rc 1 und steht auf stderr.
+- **Sperre je Arbeitsbereich:** Die Marke ist zugleich die Sperre. Sync (Gate, über `execv` bis rsync endet)
+  und Lauf (bis zum Ende, mit `--detach` im Kindprozess) halten sie geteilt. Der Aufräumer nimmt sie
+  exklusiv ohne Warten, misst darunter neu und überspringt einen belegten Bereich. Marken und ihr Ordner
+  werden ohne Linkfolge geöffnet. Sind `ci`, `ws` oder `ws-genutzt` ein Link, bricht `studio-ci` ab.
+- **Ein Arbeitsbereich je Worktree:** Der Client benennt ihn `<agent>-<ordnername>`. Jeder neue Worktree
+  ist also ein eigener voller Arbeitsbereich (am 14.12.2026 kamen so 326 an einem Tag dazu, rund 22 GB).
+  Einen gemeinsamen je Agent und Repo gibt es bewusst nicht: Gegenproben laufen aus zwei Worktrees
+  gleichzeitig (alt gegen neu) und würden sich überschreiben. Die Obergrenze hält den Platz trotzdem fest.
 
 ### Einrichtung auf studio (Cloud-Operator)
 
@@ -292,7 +303,8 @@ Auslagern auf mac, wenn zwei Suiten gleichzeitig liefen.
 
    Warum root-eigen: Tests führen Code des Repos als agentos-ci aus. Gehören `authorized_keys` oder
    das Gate dem Benutzer, könnte ein Test den Zwangsbefehl entfernen.
-4. Optional ein Aufräumen per launchd, täglich `studio-ci aufraeumen`.
+4. Aufräumen per launchd, täglich `studio-ci aufraeumen` (heute 04:17 Ortszeit), je für `agentos-ci` und
+   `agentos-release`.
 
 ### Einrichtung auf arkserver (GitHub)
 
