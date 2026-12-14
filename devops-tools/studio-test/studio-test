@@ -97,6 +97,7 @@ ROOT_RC = 1
 # #4942: Rueckfall auf mac. Ein schwerer Job zugleich (agentos-schwer, #3924); ist die Sperre nach LOKAL_WARTEN_MIN
 # noch belegt, startet nichts und der Aufrufer bekommt 75 (spaeter erneut).
 SCHWER = Path(os.environ.get("STUDIO_TEST_SCHWER", str(HEIM / ".local" / "bin" / "agentos-schwer")))
+KILL_NACH_S = 60          # #6575: nach dem Zeitlimit so viele Sekunden bis KILL (timeout -k)
 LOKAL_WARTEN_MIN = 30
 
 
@@ -400,7 +401,9 @@ def run_local_mac(root: Path, conf, extra, timeout):
     # timeout gibt es auf mac nur ueber Homebrew; in einer ssh-Sitzung ohne /opt/homebrew/bin im PATH fehlt es (N1).
     tbin = shutil.which("timeout", path=env["PATH"] + ":/opt/homebrew/bin") or shutil.which(
         "gtimeout", path=env["PATH"] + ":/opt/homebrew/bin")
-    begrenzung = [tbin, str(timeout)] if tbin else []
+    # #6575: -k 60, damit ein pytest, der TERM ignoriert, nach dem Zeitlimit hart endet. Ohne -k hielt ein haengender
+    # Lauf am 14.12. die Sperre agentos-schwer 47 min unter `timeout 1800`, und die Abnahme von R97.310 startete nicht.
+    begrenzung = [tbin, "-k", str(KILL_NACH_S), str(timeout)] if tbin else []
     if not tbin:
         say("timeout nicht gefunden, das Zeitlimit setzt studio-test selbst (Prozessgruppe)")
     full = python3_falls_noetig(pre + ["nice", "-n", "15", "taskpolicy", "-b"] + begrenzung + cmd, cmd, env)
