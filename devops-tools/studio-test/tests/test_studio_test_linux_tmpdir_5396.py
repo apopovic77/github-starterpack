@@ -32,6 +32,7 @@ SKRIPT = 'mkdir -p "$TMPDIR/daten" && printf %s "$TMPDIR" > "$MERK" && exit "$RC
 def linux(tmp_path, monkeypatch):
     monkeypatch.setattr(st.sys, "platform", "linux")
     monkeypatch.delenv("TMPDIR", raising=False)
+    monkeypatch.setattr(st, "PLATZ_DIR", tmp_path / "plaetze")  # #6589: nicht die echten Plätze am Kern belegen
     merk = tmp_path / "tmpdir.txt"
     monkeypatch.setenv("MERK", str(merk))
     wd = tmp_path / "repo"

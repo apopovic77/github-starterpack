@@ -8,7 +8,8 @@
 
 Optionen:
     --detach        nicht warten, Lauf-ID ausgeben (lange Suiten, Codex)
-    --local         gleich lokal, gedrosselt (Linux: agent-tests.slice; macOS: agentos-schwer, taskpolicy -b)
+    --local         gleich lokal, gedrosselt (Linux: agent-tests.slice, höchstens 3 Läufe zugleich;
+                    macOS: agentos-schwer, taskpolicy -b)
     --timeout S     Zeitlimit in Sekunden (Vorgabe 1800, höchstens 1800)
     --cmd "…"       Testbefehl für diesen Lauf statt aus der Konfiguration
     --dir D         Unterordner für diesen Lauf (statt TEST_DIR)
@@ -42,6 +43,7 @@ Passen die Versionen nicht zum Stand, ohne Vorgabe, mit Hinweis. Mit --streng is
 Ohne Konfiguration: requirements.txt → python -m pytest -q, package.json mit "test" → npm test --.
 Nie mitgeschickt: .git, node_modules, .venv/venv, .env*, *.key, *.pem, secrets/, alles aus .gitignore.
 """
+import fcntl
 import fnmatch
 import json
 import os
@@ -99,6 +101,12 @@ ROOT_RC = 1
 SCHWER = Path(os.environ.get("STUDIO_TEST_SCHWER", str(HEIM / ".local" / "bin" / "agentos-schwer")))
 KILL_NACH_S = 60          # #6575: nach dem Zeitlimit so viele Sekunden bis KILL (timeout -k)
 LOKAL_WARTEN_MIN = 30
+# #6589: Am Kern (Linux, Rueckfall und --local) hoechstens PLAETZE_KERN Laeufe zugleich. Die Slice drosselt nur CPU, IO
+# laesst sich dort nicht begrenzen; am 14.12. hielten 26 gleichzeitige pytest die Platte bei io some 97 %. Je Platz eine
+# Sperrdatei mit flock, die der Kernel beim Ende des letzten Prozesses freigibt.
+PLATZ_DIR = Path(os.environ.get("STUDIO_TEST_PLATZ_DIR", "/run/lock/studio-test"))
+PLAETZE_KERN = 3
+PLATZ_TAKT_S = 2
 
 
 def say(msg):
@@ -441,9 +449,66 @@ def run_local_mac(root: Path, conf, extra, timeout):
     return rc
 
 
+def platz_oeffnen(k):
+    """Sperrdatei fuer Platz k nur lesend oeffnen (flock braucht kein Schreibrecht), angelegt fuer alle lesbar."""
+    pfad = PLATZ_DIR / f"platz-{k}"
+    fd = os.open(pfad, os.O_RDONLY | os.O_CREAT, 0o644)
+    if os.fstat(fd).st_uid == os.getuid():
+        os.fchmod(fd, 0o644)  # gegen eine enge umask, sonst saehen andere Benutzer den Platz nicht
+    return fd
+
+
+def platz_nehmen(warten_s, takt_s=None):
+    """#6589: einen der PLAETZE_KERN Plaetze belegen. Liefert den Dateideskriptor, oder None, wenn nach warten_s noch
+    alle belegt sind. Der Deskriptor ist vererbbar und geht an den Testprozess mit: Der Platz bleibt belegt, bis der
+    Test wirklich endet, auch wenn studio-test vorher stirbt. flock wartet nicht auf eine von mehreren Dateien, deshalb
+    prueft der Lauf im Takt erneut."""
+    takt_s = PLATZ_TAKT_S if takt_s is None else takt_s
+    PLATZ_DIR.mkdir(parents=True, exist_ok=True)
+    if PLATZ_DIR.stat().st_uid == os.getuid():
+        PLATZ_DIR.chmod(0o1777)  # mehrere Benutzer teilen die Plaetze; sticky wie /run/lock selbst
+    ende = time.monotonic() + warten_s
+    gemeldet = False
+    while True:
+        for k in range(1, PLAETZE_KERN + 1):
+            fd = platz_oeffnen(k)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                continue
+            os.set_inheritable(fd, True)
+            if gemeldet:
+                say(f"Platz {k} frei, Lauf beginnt")
+            return fd
+        if time.monotonic() >= ende:
+            return None
+        if not gemeldet:
+            say(f"alle {PLAETZE_KERN} Plätze am Kern belegt, warte höchstens {warten_s / 60:.0f} min")
+            gemeldet = True
+        time.sleep(takt_s)
+
+
 def run_local(root: Path, conf, extra, timeout):
     if sys.platform == "darwin":
         return run_local_mac(root, conf, extra, timeout)
+    try:
+        platz = platz_nehmen(LOKAL_WARTEN_MIN * 60)
+    except OSError as e:
+        # Ohne Platzverwaltung liefe der Lauf ungebremst; das soll niemand still bekommen.
+        say(f"Plätze am Kern nicht lesbar ({PLATZ_DIR}: {e}), nichts gestartet")
+        return FALLBACK_RC
+    if platz is None:
+        say(f"nach {LOKAL_WARTEN_MIN} min noch alle {PLAETZE_KERN} Plätze am Kern belegt, nichts gestartet "
+            f"(rc {FALLBACK_RC}, später erneut). Lange Suiten mit --detach auf studio.")
+        return FALLBACK_RC
+    try:
+        return _run_local_linux(root, conf, extra, timeout, platz)
+    finally:
+        os.close(platz)
+
+
+def _run_local_linux(root: Path, conf, extra, timeout, platz):
     wd = root / conf["sub"]
     cmd = conf["cmd"] + extra
     say(f"läuft auf arkserver, gedrosselt (agent-tests.slice): {' '.join(cmd)}")
@@ -456,14 +521,15 @@ def run_local(root: Path, conf, extra, timeout):
     pre = base if probe.returncode == 0 else []
     if not pre:
         say("systemd-run --user nicht verfügbar, nur nice/ionice")
-    full = pre + ["nice", "-n", "15", "ionice", "-c3", "timeout", str(timeout)] + cmd
+    # #6589: -k wie auf mac (#6575), damit ein Lauf, der TERM ignoriert, seinen Platz nicht dauerhaft haelt.
+    full = pre + ["nice", "-n", "15", "ionice", "-c3", "timeout", "-k", str(KILL_NACH_S), str(timeout)] + cmd
     env = lokale_umgebung(wd, conf, penv)
     full = python3_falls_noetig(full, cmd, env)
     if conf["teile"] <= 1:
         # Eigenes TMPDIR je Lauf wie unter macOS und im aufgeteilten Zweig (#5396): Agenten-Panes haben oft keins,
         # und TEST_CMD mancher Repos baut darauf (cloud-api: "$TMPDIR/daten", sonst "/daten"). Danach wieder weg.
         with tempfile.TemporaryDirectory(prefix="studio-test-lokal-") as tmp:
-            return subprocess.run(full, cwd=wd, env={**env, "TMPDIR": tmp}).returncode
+            return subprocess.run(full, cwd=wd, env={**env, "TMPDIR": tmp}, pass_fds=(platz,)).returncode
     # Aufgeteilt: je Teil ein Prozess mit eigenem TMPDIR, die Drosselung gilt für alle zusammen nicht,
     # deshalb je Teil ein eigener Scope mit anteiliger Quote.
     parts = split_files(wd, conf["dateien"], conf["teile"], conf["ohne"])
@@ -478,7 +544,8 @@ def run_local(root: Path, conf, extra, timeout):
             td.mkdir()
             logp = td.with_suffix(".log")
             procs.append((k, subprocess.Popen(full + files, cwd=wd, env={**env, "TMPDIR": str(td), "STUDIO_TEIL": str(k)},
-                                              stdout=open(logp, "wb"), stderr=subprocess.STDOUT), logp, len(files)))
+                                              stdout=open(logp, "wb"), stderr=subprocess.STDOUT, pass_fds=(platz,)),
+                          logp, len(files)))
         say(f"{len(parts)} Teile gestartet")
         rcs = []
         for k, p, logp, n in procs:
