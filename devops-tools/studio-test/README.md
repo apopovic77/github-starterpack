@@ -38,9 +38,10 @@ studio-test --kurz                    # eigener Platz für Tests bis fünf Minut
 studio-test --normal                  # normaler Weg auch bei TEST_KURZ=1
 ```
 
-Rückgabewerte für normale Läufe: der des Tests; 124 bei Zeitlimit; Rückfall auf arkserver bei rc 255 (keine Verbindung)
-oder 75 (alle Plätze länger als `TEST_WAIT` belegt).
-Am Kern endet ein lokaler Lauf mit rc 75, wenn dort 30 min lang alle drei Plätze belegt sind (#6589).
+Normale Läufe geben den Teststatus zurück, bei Zeitablauf 124. Kann ein Lauf wegen belegter Plätze
+oder eines Takts nicht beginnen (75) oder fehlt die Verbindung (255), gelten die Rückfallregeln des Clients.
+Ein bereits begonnener Lauf, der dem Takt weichen muss, endet mit 76 und muss nach der Suite neu gestartet werden.
+Das betrifft auch abgekoppelte Läufe. Der Grund steht im Status und im Protokoll.
 
 ### Konfiguration je Repo
 
@@ -202,8 +203,9 @@ bleibt lokal. Die Kombination `--kurz --local` ist ungültig.
 - Aktivierung ausschließlich im Zwangsbefehl für die Entwicklung mit `STUDIO_CI_KURZ=1`.
   Vorgabe aus. Ein alter Empfänger kennt den Befehl `kurz` nicht und startet keinen längeren Lauf.
   Der Benutzer der Takt-Suite darf ihn auch bei gesetztem Schalter nicht verwenden.
-- Vor der Freigabe auf studio denselben Takt mit und ohne parallele auth-api messen. Höchstens 5 %
-  zusätzliche Dauer, die ganze auth-api unter fünf Minuten ab Aufruf. Diese Messung steht noch aus.
+- Auf studio die Dauer je bestandenem Test pro Teil mit und ohne parallele auth-api messen.
+  Grenze laut Cloud-release vom 15.12.2026 je Teil +10 %. Überlappende lange Entwicklungsläufe
+  machen den Vergleich unbrauchbar. Die Wiederholung steht aus.
   Zurück mit `STUDIO_CI_KURZ=0` für neue Aufrufe, für den vollständigen Rückweg beide Programme
   aus der Sicherung herstellen. Zuletzt geprobt im Labor mit `tests/test_kurzlauf_6836.py`.
 
@@ -273,14 +275,43 @@ Bei einem alten Empfänger auf studio bleibt der bisherige Zielrechner erhalten.
 ### Vorrang der Takt-Suite (#6518, 13.12.2026)
 
 Jeder Benutzer hat eigene Plätze. Ohne Abstimmung verdrängten Entwicklungsläufe (`agentos-ci`) die Takt-Suite (`agentos-release`), Teile liefen in die Grenze von 1800 s.
-- Ein Lauf mit `STUDIO_CI_ROLLE=takt` hält eine geteilte Sperre auf `/Users/Shared/agentos-ci/takt.lock` (`STUDIO_CI_VORRANG`). Ein normaler Entwicklungslauf prüft sie vor der Lauf-ID (auch mit `--detach`), während er auf einen Platz wartet, mit dem Platz und noch einmal nach der Sperre seines Arbeitsbereichs, vor dem Setup: Ist sie gehalten, endet er mit rc 75 und „Takt-Suite laeuft auf studio …“. Ohne `--detach` rechnet der Client ihn wie bei vollen Plätzen auf arkserver, mit `--detach` bekommt der Aufrufer rc 75 und den Grund. Ein Lauf, der so oder wegen voller Plätze nie begann, steht im Status als `abgewiesen` mit rc. Laufende Entwicklungsläufe laufen zu Ende.
+- Ein Lauf mit `STUDIO_CI_ROLLE=takt` hält eine geteilte Sperre auf `/Users/Shared/agentos-ci/takt.lock` (`STUDIO_CI_VORRANG`). Ein normaler Entwicklungslauf prüft sie vor der Lauf-ID (auch mit `--detach`), während er auf einen Platz wartet, mit dem Platz und noch einmal nach der Sperre seines Arbeitsbereichs, vor dem Setup: Ist sie gehalten, endet er mit rc 75 und „Takt-Suite laeuft auf studio …“. Ohne `--detach` rechnet der Client ihn wie bei vollen Plätzen auf arkserver, mit `--detach` bekommt der Aufrufer rc 75 und den Grund. Ein Lauf, der so oder wegen voller Plätze nie begann, steht im Status als `abgewiesen` mit rc.
 - Die Rolle setzt nur der Zwangsbefehl in der root-eigenen `authorized_keys` von agentos-release: `command="STUDIO_CI_ROLLE=takt STUDIO_CI_SPEICHER_GB=8 /Users/agentos-ci/bin/studio-ci gate",…`.
 - Aufhalten kann ein Entwicklungslauf die Suite nicht: Sie nimmt die Sperre ohne zu warten und läuft notfalls ohne Vorrang weiter (Hinweis „Vorrang der Takt-Suite nicht gesetzt“).
 - **Einrichten:** `install -d -o root -g wheel -m 0755 /Users/Shared/agentos-ci` und `install -o agentos-release -g staff -m 0644 /dev/null /Users/Shared/agentos-ci/takt.lock`, dann den Zwangsbefehl von agentos-release um `STUDIO_CI_ROLLE=takt` ergänzen.
 - **Rückweg:** `STUDIO_CI_ROLLE=takt` aus dem Zwangsbefehl nehmen; ohne gehaltene Sperre ändert sich nichts.
 - **Auf studio seit 13.12.2026 15:16Z** (Gate 1ef5bc7c, Sicherungen `/var/root/studio-ci.vor-6518-20261213T151649Z` und `/var/root/agentos-release-authorized_keys.vor-6518-20261213T151649Z`). Rückweg des Gates zuletzt geprobt am 13.12.2026: zurück auf afdd786a um 15:17:01Z, `ping` ok; wieder vor auf 1ef5bc7c um 15:17:03Z, `ping` ok.
 - **Live-Probe 13.12.2026:** Sperre als agentos-release gehalten. Entwicklungslauf ohne `--detach`: Grund, Rückfall auf arkserver, rc 0. Mit `--detach`: Grund, rc 75. Ohne Sperre lief derselbe Lauf auf studio.
-- Tests: `tests/test_studio_ci_vorrang_6518.py`.
+- Tests in `tests/test_studio_ci_vorrang_6518.py` und `tests/test_takt_vorlauf_6836.py`.
+
+### Takt vormerken (#6836)
+
+Der Sammler meldet den Takt bereits vor dem Sammeln über den Alias `studio-vorlauf` an.
+Sein eigener Schlüssel bei agentos-release bekommt den Zwangsbefehl
+`restrict,command="STUDIO_CI_ROLLE=vorlauf STUDIO_CI_SPEICHER_GB=8 /Users/agentos-ci/bin/studio-ci gate"`.
+Diese Rolle kennt ausschließlich `studio-ci ping` und `studio-ci vormerken RUN_ID RUN_ATTEMPT`.
+Beide Kennungen stammen aus GitHub und bestehen aus 1 bis 19 Dezimalstellen ohne führende Null.
+Die Rolle `takt` erneuert die Vormerkung beim Vorbereiten über `studio-release` und löscht sie mit
+`studio-ci freigeben RUN_ID RUN_ATTEMPT` nach dem Lauf oder beim Halt. Bei Fehler läuft der Takt mit Warnung weiter.
+
+Cloud-Operator legt vor dem Einschalten neben `takt.lock` den Ordner
+`/Users/Shared/agentos-ci/vorlauf` an (agentos-release, Modus 0755, Elternordner weiter root).
+Jeder Versuch hat eine leere Datei `RUN_ID-RUN_ATTEMPT`. Ihre Änderungszeit auf studio zählt.
+Nach 35 Minuten verfällt sie, beim nächsten Vormerken wird sie entfernt. Die Benutzer benötigen
+keine gemeinsame Schreibberechtigung. Zuerst beide Empfänger aktualisieren, dann den Schlüssel einrichten
+und `ping` über eine frische Verbindung prüfen. Erst danach den Release-Workflow einschalten.
+
+Eine Vormerkung wirkt auf die Vergabe normaler Plätze und den Start vor der Einrichtung.
+Erst wenn die Suite die gemeinsame Sperre bei zwei aufeinanderfolgenden Prüfungen hält,
+beendet der Empfänger laufende normale Tests geordnet wie bei einem Abbruch (#6795).
+Eine eigene Prozessgruppe umfasst die Einrichtung und alle Teile. Damit zählt auch die Einrichtung
+zur Zeitgrenze. Der Empfänger gibt Platz und Arbeitsbereich frei und meldet den Abbruch mit 76.
+Kurzläufe und der Mac bleiben unabhängig. Bereits vor dem Einspielen gestartete Empfänger
+kennen die Regel noch nicht.
+
+Für den Rückweg zuerst die Workflow-Schritte zurücknehmen, dann beide Empfänger aus der Sicherung
+wiederherstellen und den Vorlauf-Schlüssel entfernen. Auf beiden Wegen `ping` prüfen.
+Der Rückweg für den Vorlauf steht im Betrieb noch aus.
 
 ### Plätze am Kern (#6589, 14.12.2026)
 

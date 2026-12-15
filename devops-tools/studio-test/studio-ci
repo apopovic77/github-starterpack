@@ -63,14 +63,15 @@ MAC_TIMEOUT = 10 * 60           # gemeinsame Bausperre einschließlich Einrichtu
 KURZ_TIMEOUT = 300
 KURZ_TEILE = 4
 # #6518: Vorrang der Takt-Suite. Jeder Benutzer hat eigene Plaetze (~/ci/slots), die Takt-Suite (eigener Benutzer)
-# und die Entwicklungslaeufe wissen sonst nichts voneinander. Waehrend eines Laufs mit Rolle `takt` (Datei ~/ci/rolle,
-# nur der Benutzer selbst schreibt sein Heim) haelt der Lauf eine geteilte Sperre auf VORRANG_DATEI. Ein neuer
+# und die Entwicklungslaeufe wissen sonst nichts voneinander. Waehrend eines Laufs mit Rolle `takt`
+# (aus dem Zwangsbefehl) haelt der Lauf eine geteilte Sperre auf VORRANG_DATEI. Ein neuer
 # Entwicklungslauf prueft sie mit einer exklusiven Probe: Ist sie gehalten, startet er nicht (rc 75), und der Client
-# rechnet wie bei vollen Plaetzen auf arkserver. Laufende Entwicklungslaeufe laufen zu Ende. Halten kann ein
+# rechnet wie bei vollen Plaetzen auf arkserver. Laufende lange Tests weichen mit rc 76. Halten kann ein
 # Entwicklungslauf die Takt-Suite nicht: Sie nimmt die geteilte Sperre ohne zu warten und laeuft auch ohne sie.
 VORRANG_DATEI = Path(os.environ.get("STUDIO_CI_VORRANG", "/Users/Shared/agentos-ci/takt.lock"))
 RC_VORRANG = 75
-TAKT_GRUND = ("Takt-Suite laeuft auf studio, Entwicklungslaeufe warten bis zu ihrem Ende (#6518). Lauf nicht "
+RC_VERDRAENGT = 76
+TAKT_GRUND = ("Takt-Suite laeuft auf studio oder wird vorbereitet, Entwicklungslaeufe warten bis zu ihrem Ende (#6518). Lauf nicht "
               "begonnen (rc 75): ohne --detach rechnet der Client ihn auf arkserver, mit --detach spaeter erneut starten")
 # Speichergrenze je Lauf (#4720): RSS aller Prozesse des Laufs zusammen. Am 26.11. und 02.12.2026 wuchs je ein
 # Lauf auf über 19 GB, auf einem Rechner, den wir mit P3 teilen.
@@ -266,12 +267,18 @@ RSYNC_OK_VALUE = re.compile(r"^--(max-size|timeout|modify-window)=[0-9]+[kKmMgG]
 
 def gate():
     raw = os.environ.get("SSH_ORIGINAL_COMMAND", "").strip()
-    if not raw:
+    vorlauf = os.environ.get("STUDIO_CI_ROLLE") == "vorlauf"
+    if not raw and not vorlauf:
         die("keine interaktive Sitzung", 1)
     try:
         argv = shlex.split(raw)
     except ValueError:
-        die("Befehl nicht lesbar")
+        die("Vorlauf nicht erlaubt" if vorlauf else "Befehl nicht lesbar")
+    if vorlauf and argv != ["studio-ci", "ping"]:
+        if argv[:2] != ["studio-ci", "vormerken"] or not vormerk_befehl(argv[1:]):
+            die("Vorlauf nicht erlaubt")
+    if argv[:2] in (["studio-ci", "vormerken"], ["studio-ci", "freigeben"]):
+        sys.exit(vormerkung(argv[1:]))
     grund = ungesund()
     if grund:
         die(f"ungesund, kein Lauf: {grund}", RC_UNGESUND)
@@ -1077,7 +1084,79 @@ def vorrang_nehmen(out):
         return None
 
 
+VORLAUF_S = 35 * 60
+VERSUCH = re.compile(r"[1-9][0-9]{0,18}-[1-9][0-9]{0,18}")
+
+
+def vormerk_befehl(argv):
+    """Je eine Marke pro GitHub-Lauf und Versuch. Die Rolle kommt aus dem Zwangsbefehl."""
+    return (len(argv) == 3 and argv[0] in ("vormerken", "freigeben")
+            and all(re.fullmatch(r"[1-9][0-9]{0,18}", x) for x in argv[1:]))
+
+
+def marken(ordner):
+    """Nur reguläre Dateien im vom Betrieb eingerichteten Ordner auswerten."""
+    grenze = time.time() - VORLAUF_S
+    with os.scandir(ordner) as eintraege:
+        for eintrag in eintraege:
+            if not VERSUCH.fullmatch(eintrag.name):
+                continue
+            try:
+                info = eintrag.stat(follow_symlinks=False)
+            except FileNotFoundError:  # zwischen Auflisten und Lesen freigegeben
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not info.st_size:
+                yield eintrag.name, info.st_mtime > grenze
+
+
+def vormerkung(argv):
+    """Schreiber unter agentos-release. Nur die Takt-Rolle darf die eigene Marke lösen."""
+    vorlauf = os.environ.get("STUDIO_CI_ROLLE") == "vorlauf"
+    if not vormerk_befehl(argv) or not (rolle() == "takt" or (vorlauf and argv[0] == "vormerken")):
+        die("Vorlauf nicht erlaubt")
+    name = "-".join(argv[1:])
+    try:
+        ordner = os.open(VORRANG_DATEI.parent / "vorlauf", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            # Ablaufbereinigung und Erneuerung dürfen einander nicht überholen.
+            fcntl.flock(ordner, fcntl.LOCK_EX)
+            if argv[0] == "freigeben":
+                try:
+                    os.unlink(name, dir_fd=ordner)
+                except FileNotFoundError:
+                    return 0  # bereits freigegeben oder abgelaufen
+            else:
+                for alt, aktiv in list(marken(ordner)):
+                    if not aktiv:
+                        os.unlink(alt, dir_fd=ordner)
+                fd = os.open(name, os.O_CREAT | os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW, 0o644, dir_fd=ordner)
+                try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size:
+                        die("Ungültige Vormerkung")
+                    os.utime(fd)
+                finally:
+                    os.close(fd)
+        finally:
+            os.close(ordner)
+    except OSError:
+        die("Vormerkung nicht möglich")
+    return 0
+
+
 def takt_laeuft() -> bool:
+    """Neue normale Läufe weichen schon während der Vorbereitung. Bestehende erst bei laufender Suite."""
+    if suite_laeuft():
+        return True
+    try:
+        return any(aktiv for _, aktiv in marken(VORRANG_DATEI.parent / "vorlauf"))
+    except FileNotFoundError:  # vor der Einrichtung des Vorlaufs bleibt nur die Suite-Sperre
+        return False
+    except OSError:
+        die("Takt-Vormerkung nicht lesbar", RC_VORRANG)
+
+
+def suite_laeuft() -> bool:
     """Entwicklungslauf: haelt gerade eine Takt-Suite die geteilte Sperre? Eine fehlende Datei heisst nein."""
     try:
         fh = open(VORRANG_DATEI, "r")
@@ -1414,7 +1493,28 @@ def vorbereiten(root, workdir, setup, run_tmp, out):
     return env
 
 
-def kurz_rechnen(run_id, root, workdir, setup, teile, *command, mac=False):
+class Verdraengt(Abbruch):
+    """Der Takt übernimmt studio nach Beginn des Entwicklungslaufs."""
+
+
+def warten_mit_vorrang(p, rest):
+    """Die unveränderte Frist gilt über alle Abfragen. Kein Abbruch durch eine flüchtige Platzprüfung."""
+    ende = time.monotonic() + rest
+    belegt = False
+    while True:
+        try:
+            return p.wait(timeout=min(0.5, max(0, ende - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= ende:
+                raise
+            jetzt = suite_laeuft()
+            if belegt and jetzt and p.poll() is None:
+                _ABBRUCH["geworfen"] = True  # wie bei SIGTERM darf kein zweiter Abbruch das Aufräumen unterbrechen
+                raise Verdraengt(RC_VERDRAENGT)
+            belegt = jetzt
+
+
+def gruppe_rechnen(run_id, root, workdir, setup, teile, *command, mac=False):
     """Privater Kindprozess, kein Gate-Befehl. Die feste Gruppe behält ihre Priorität auch bei der Aufteilung."""
     if mac and not mac_last_ok():  # unter der echten Bausperre, noch vor der Einrichtung
         die("Mac inzwischen belegt", RC_VORRANG)
@@ -1424,6 +1524,8 @@ def kurz_rechnen(run_id, root, workdir, setup, teile, *command, mac=False):
     env = vorbereiten(root, workdir, setup, run_tmp, sys.stdout)
     if int(teile) == 1:
         os.execvpe(command[0], command, env)
+    # Auch ein direktes Signal an den Leiter der Teile durchläuft deren Aufräumpfad (#6795).
+    abbruch_vorbereiten()
     parts = split_files(root, workdir, int(teile), sys.stdout)
     return run_parts(run_id, workdir, list(command), env, run_tmp, parts, None, sys.stdout, gemeinsam=True)
 
@@ -1431,11 +1533,12 @@ def kurz_rechnen(run_id, root, workdir, setup, teile, *command, mac=False):
 def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out, teile=1):
     kurz = meta.get("kurz") is True
     mac = mac_rolle()
-    im_kind = kurz or mac
     takt = rolle() == "takt"
+    normal = not (kurz or mac or takt)
+    im_kind = not takt
     vorrang_fh = vorrang_nehmen(out) if takt else None
     try:
-        if im_kind:
+        if kurz or mac:
             slot_fh, slot, waited = take_slot(out, wait_max, kurz=True)
         else:
             slot_fh, slot, waited = take_slot(out, wait_max, takt_beachten=not takt)
@@ -1455,7 +1558,7 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
         def warten(halter):
             log(out, f"Arbeitsbereich {root.name} belegt von Lauf {halter}, warte …")
         with Lock(root.parent / f"{root.name}.lock", run_id, warten):
-            if not im_kind and not takt and takt_laeuft():              # Takt begann waehrend des Wartens auf den Arbeitsbereich
+            if normal and takt_laeuft():              # Takt begann waehrend des Wartens auf den Arbeitsbereich
                 abgewiesen = True
                 log(out, TAKT_GRUND)
                 raise SystemExit(RC_VORRANG)
@@ -1464,8 +1567,9 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
             t0 = time.monotonic()
             if im_kind:
                 # Eine eigene Prozessgruppe für die ganze Arbeit, einschließlich Einrichtung und aller Teile.
-                cmd = mit_vorrang([sys.executable, "-I", "-u", str(Path(__file__).resolve()), "_mac" if mac else "_kurz",
-                                   run_id, str(root), str(workdir), setup, str(teile), *command], kurz=True)
+                modus = "_mac" if mac else ("_kurz" if kurz else "_normal")
+                cmd = mit_vorrang([sys.executable, "-I", "-u", str(Path(__file__).resolve()), modus,
+                                   run_id, str(root), str(workdir), setup, str(teile), *command], kurz=kurz or mac)
                 env = {"HOME": str(HOME), "PATH": BREW_PATH, "LANG": "en_US.UTF-8"}
                 if mac:
                     schwer = mac_sperre()
@@ -1499,10 +1603,10 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
                 waechter = SpeicherWaechter([p.pid], speicher_grenze_gb(), out).start()
                 try:
                     rest = max(0, timeout - (time.monotonic() - t0)) if im_kind else timeout
-                    rc = p.wait(timeout=rest)
+                    rc = warten_mit_vorrang(p, rest) if normal else p.wait(timeout=rest)
                 except subprocess.TimeoutExpired:
                     if im_kind:
-                        reste_beenden([p], out, "Zeitgrenze", sofort=True)
+                        reste_beenden([p], out, "Zeitgrenze", sofort=kurz or mac)
                         if kurz:
                             log(out, "Kurzlauf zu lang, bitte mit --normal starten")
                     else:
@@ -1526,12 +1630,18 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
             if waechter.ausgeloest:
                 rc = RC_SPEICHER
             reader.join(timeout=5)
+            if normal and teile > 1 and rc == RC_ABBRUCH:
+                raise Abbruch(rc)
             log(out, f"Ende rc={rc} nach {time.monotonic() - t0:.1f} s")
     except SystemExit as e:
         rc = e.code if isinstance(e.code, int) else 1
         if isinstance(e, Abbruch):
             abgebrochen = True
-            log(out, f"Lauf abgebrochen ({_ABBRUCH['grund'] or 'Signal'}), rc {rc}")
+            if isinstance(e, Verdraengt):
+                meta["grund"] = "Lauf vom Takt verdrängt, bitte nach Ende der Takt-Suite neu starten"
+                log(out, f"{meta['grund']} (rc {rc})")
+            else:
+                log(out, f"Lauf abgebrochen ({_ABBRUCH['grund'] or 'Signal'}), rc {rc}")
     finally:
         slot_fh.close()
         if vorrang_fh is not None:
@@ -1890,10 +2000,12 @@ def cmd_aufraeumen(_args):
 def main(argv, from_gate=False):
     # Das Gate zuerst: ensure_dirs() legt Ordner an und hinge selbst, wenn das Volume hängt. gate() prüft vorher
     # (Cloud-Security M2, #4758); gate_rsync und main(…, from_gate=True) rufen ensure_dirs() danach.
-    if argv and argv[0] in ("_kurz", "_mac") and not from_gate:
-        return kurz_rechnen(*argv[1:], mac=argv[0] == "_mac")
     if argv and argv[0] == "gate" and not from_gate:
         return gate()
+    if os.environ.get("STUDIO_CI_ROLLE") == "vorlauf" and argv != ["ping"]:
+        die("Vorlauf nicht erlaubt")
+    if argv and argv[0] in ("_kurz", "_mac", "_normal") and not from_gate:
+        return gruppe_rechnen(*argv[1:], mac=argv[0] == "_mac")
     ensure_dirs()
     if not argv:
         die("Befehl fehlt: run|kurz|status|log|ping|aufraeumen")

@@ -154,8 +154,10 @@ def test_laeufe_nutzen_mit_vorrang(tmp_path, monkeypatch, teile):
     monkeypatch.setattr(m.subprocess, "Popen", start)
     with pytest.raises(Weiter):
         m.main(["run", "labor", ".", "none", "60", "1", "0", f"teile={teile}", "--", "pytest"])
-    assert befehle == [[str(tp), "-c", "utility", "/usr/bin/nice", "-n", str(m.NICE), "pytest"]
-                        + (["tests/test_a.py"] if teile > 1 else [])]
+    [cmd] = befehle
+    assert cmd[:6] == [str(tp), "-c", "utility", "/usr/bin/nice", "-n", str(m.NICE)]
+    assert cmd[6:11] == [sys.executable, "-I", "-u", str(Path(m.__file__).resolve()), "_normal"]
+    assert cmd[12:] == [str(ordner.parent), str(ordner.parent.resolve()), "none", str(teile), "pytest"]
 
 
 # --------------------------------------------------------------------------- c) Sperre am Kern
