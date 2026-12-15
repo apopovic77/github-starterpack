@@ -15,3 +15,7 @@ vendor/
 # Local overrides
 .env
 dev.env
+
+# Python
+__pycache__/
+*.pyc

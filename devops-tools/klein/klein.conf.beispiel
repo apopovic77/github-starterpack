@@ -3,7 +3,8 @@ REPO=Arkturian/auth-api
 SSH_ZIEL=root@arkturian.com
 BASIS=http://127.0.0.1:8050
 HEALTH=/api/v1/health                 # muss {"commit": "<sha>"} nennen
-EINHEIT=auth-api                      # systemd-Unit, deren Journal auf Tracebacks geprueft wird
+WORKFLOW=deploy.yml                   # der Workflow in .github/workflows, der nach main ausrollt
+EINHEIT=auth-api                      # systemd-Unit, deren Journal auf Tracebacks geprueft wird; SSH_ZIEL muss es lesen duerfen
 ANTWORTEN="/api/v1/auth/me=401 /api/v1/auth/.well-known/jwks.json=200"   # pfad=statuscode, mindestens eine ohne Ausweis
 MIGRATION="alembic"                   # Pfade, die einen kleinen Weg ausschliessen
 VORHER_CMD="${VORHER_CMD:-}"                         # optional: Exit ungleich 0 heisst "jetzt nicht", etwa wenn ein Takt ausrollt
