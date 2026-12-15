@@ -13,7 +13,7 @@ verhindert Shell, Portweiterleitung und Pfade außerhalb von ~/ci. Die Trennung 
 studio leistet der Benutzer agentos-ci selbst (kein Admin, kein Zugriff auf fremde Bereiche).
 authorized_keys und dieses Skript gehören deshalb root und sind für agentos-ci nicht schreibbar.
 
-Grenzen je Lauf: Zeit höchstens MAX_TIMEOUT (rc 124). Speicher aller Prozesse des Laufs zusammen höchstens
+Grenzen je Lauf: Zeit höchstens 30 Minuten, für die Takt-Suite 45 Minuten (rc 124). Speicher aller Prozesse des Laufs zusammen höchstens
 STUDIO_CI_SPEICHER_GB, Vorgabe 8, gekappt auf 16 (rc 123, #4720). Die Speichergrenze setzt nur die Umgebung
 des Zwangsbefehls in authorized_keys, nicht der Aufrufer.
 """
@@ -55,6 +55,7 @@ WS_SCHONFRIST_S = 2 * 3600       # ein eben genutzter Arbeitsbereich bleibt auch
 MAX_SLOTS = int(os.environ.get("STUDIO_CI_SLOTS", "3"))
 NICE = int(os.environ.get("STUDIO_CI_NICE", "10"))
 MAX_TIMEOUT = 30 * 60
+MAX_TAKT_TIMEOUT = 45 * 60
 # #6518: Vorrang der Takt-Suite. Jeder Benutzer hat eigene Plaetze (~/ci/slots), die Takt-Suite (eigener Benutzer)
 # und die Entwicklungslaeufe wissen sonst nichts voneinander. Waehrend eines Laufs mit Rolle `takt` (Datei ~/ci/rolle,
 # nur der Benutzer selbst schreibt sein Heim) haelt der Lauf eine geteilte Sperre auf VORRANG_DATEI. Ein neuer
@@ -914,7 +915,7 @@ def cmd_run(args, from_gate):
     ws, sub, setup, timeout, wait_max, detach = head
     if not NAME_RE.match(ws) or not REL_RE.match(sub) or setup not in ("python", "node", "none"):
         die("run: ungültige Angabe")
-    timeout = min(int(timeout), MAX_TIMEOUT)
+    timeout = min(int(timeout), MAX_TAKT_TIMEOUT if rolle() == "takt" else MAX_TIMEOUT)
     wait_max = min(int(wait_max), 1800)
     ensure_dirs()
     root = WS / ws
@@ -1372,7 +1373,7 @@ def _zuruecklegen(tfd: int, beiseite: str, name: str, st, fehler: list) -> None:
 
 def _tmp_putzen(alt, fehler: list) -> int:
     """Reste in `CI/tmp` (#6698): Lauf-Ordner abgebrochener Läufe und lose Testdateien, mtime älter als
-    AUFRAEUMEN_TAGE. Ein Lauf dauert höchstens MAX_TIMEOUT; was so alt ist, gehört keinem laufenden mehr. `tmp` ist
+    AUFRAEUMEN_TAGE. Ein Lauf dauert höchstens MAX_TAKT_TIMEOUT; was so alt ist, gehört keinem laufenden mehr. `tmp` ist
     über einen Deskriptor gebunden; jeder Eintrag wird erst unter einen Zufallsnamen beiseitegelegt und dort geprüft.
     Ein frischer Ersatz unter dem alten Namen kommt ohne Ersetzen zurück (`_zuruecklegen`)."""
     try:

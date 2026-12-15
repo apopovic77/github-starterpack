@@ -10,7 +10,7 @@ Optionen:
     --detach        nicht warten, Lauf-ID ausgeben (lange Suiten, Codex)
     --local         gleich lokal, gedrosselt (Linux: agent-tests.slice, höchstens 3 Läufe zugleich;
                     macOS: agentos-schwer, taskpolicy -b)
-    --timeout S     Zeitlimit in Sekunden (Vorgabe 1800, höchstens 1800)
+    --timeout S     Zeitlimit in Sekunden (Vorgabe 1800, höchstens 1800, für die Takt-Suite auf studio 2700)
     --cmd "…"       Testbefehl für diesen Lauf statt aus der Konfiguration
     --dir D         Unterordner für diesen Lauf (statt TEST_DIR)
     --setup S       python|node|none für diesen Lauf (statt TEST_SETUP)
@@ -604,7 +604,7 @@ def main():
         i = argv.index("--")
         argv, extra = argv[:i], argv[i + 1:]
     detach = local = dry = False
-    timeout = 1800
+    studio_timeout = 1800
     cmd_override = None
     over = {}
     it = iter(argv)
@@ -616,7 +616,7 @@ def main():
         elif a in ("-n", "--dry-run"):
             dry = True
         elif a == "--timeout":
-            timeout = min(int(next(it)), 1800)
+            studio_timeout = min(int(next(it)), 2700)
         elif a == "--cmd":
             cmd_override = next(it)
             over["TEST_CMD"] = cmd_override
@@ -634,6 +634,7 @@ def main():
             over["TEST_STRENG"] = "1"
         else:
             sys.exit(f"studio-test: unbekannte Option {a} (Testargumente nach --)")
+    timeout = min(studio_timeout, 1800)  # Lokale Läufe und Rückfall behalten ihre Grenze.
     root = repo_root()
     conf = load_conf(root, over)
     if cmd_override:
@@ -664,7 +665,7 @@ def main():
     say(f"Abgleich {dt:.1f} s → studio:{ws}"
         + (f" · Versionen wie Produktion: {conf['abgleich']}" if conf.get("abgleich") else ""))
 
-    remote = ["studio-ci", "run", ws, conf["sub"], conf["setup"], str(timeout), str(conf["wait"]),
+    remote = ["studio-ci", "run", ws, conf["sub"], conf["setup"], str(studio_timeout), str(conf["wait"]),
               "1" if detach else "0"] + ([f"teile={conf['teile']}"] if conf["teile"] > 1 else []) + ["--"] \
         + conf["cmd"] + extra
     remote_str = " ".join(shlex.quote(x) for x in remote)
