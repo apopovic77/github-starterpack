@@ -6,4 +6,4 @@ HEALTH=/api/v1/health                 # muss {"commit": "<sha>"} nennen
 EINHEIT=auth-api                      # systemd-Unit, deren Journal auf Tracebacks geprueft wird
 ANTWORTEN="/api/v1/auth/me=401 /api/v1/auth/.well-known/jwks.json=200"   # pfad=statuscode, mindestens eine ohne Ausweis
 MIGRATION="alembic"                   # Pfade, die einen kleinen Weg ausschliessen
-VORHER_CMD=""                         # optional: Exit ungleich 0 heisst "jetzt nicht", etwa wenn ein Takt ausrollt
+VORHER_CMD="${VORHER_CMD:-}"                         # optional: Exit ungleich 0 heisst "jetzt nicht", etwa wenn ein Takt ausrollt

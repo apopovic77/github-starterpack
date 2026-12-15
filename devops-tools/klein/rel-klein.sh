@@ -15,9 +15,10 @@ set -u
 NEU=${1:?sha}; ZWEIG=${2:?zweig}; LOG=${3:?suite-log}; cd "${4:-.}" || exit 1
 z(){ date -u +%H:%M:%SZ; }
 nein(){ echo "$1"; exit "${2:-1}"; }
-[ -f .devops/klein.conf ] || nein ".devops/klein.conf fehlt"
-# shellcheck disable=SC1091
-. .devops/klein.conf
+KONF=${KLEIN_CONF:-.devops/klein.conf}               # anderer Ort nur fuer den ersten Lauf, bevor die Datei auf main ist
+[ -f "$KONF" ] || nein "$KONF fehlt"
+# shellcheck disable=SC1090
+. "$KONF"
 : "${REPO:?}" "${SSH_ZIEL:?}" "${BASIS:?}" "${HEALTH:?}" "${EINHEIT:?}"
 grep -q "^.*Ende rc=0" "$LOG" 2>/dev/null && ! grep -qE "^(FAILED|ERROR)" "$LOG" || nein "Suite nicht gruen" 9
 git fetch -q origin; ALT=$(git rev-parse origin/main)
