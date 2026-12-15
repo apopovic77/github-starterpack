@@ -1,7 +1,7 @@
 """#4758 (Cloud ae955d7c, 02.12.2026): Schutz für studio nach dem Hänger vom 02.12.
 
 a) studio-ci prüft vor jedem Befehl, ob die Platten antworten, und lehnt sonst mit rc 255 ab (wie nicht erreichbar).
-b) Läufe starten mit Hintergrund-QoS (taskpolicy -b) und nice.
+b) Normale Läufe starten mit Utility-QoS und nice. Der Kurzplatz hat Hintergrund-QoS.
 c) studio-test kennt eine Sperrdatei am Kern: Läufe rechnen dann sofort auf arkserver, ping endet mit 255.
 """
 import importlib.machinery
@@ -130,10 +130,32 @@ def test_mit_vorrang_ohne_taskpolicy_nur_nice(monkeypatch, tmp_path):
     assert ci.mit_vorrang(["pytest"]) == ["/usr/bin/nice", "-n", str(ci.NICE), "pytest"]
 
 
-def test_laeufe_nutzen_mit_vorrang():
-    quelle = (HIER / "studio-ci").read_text()
-    assert quelle.count("subprocess.Popen(mit_vorrang(") == 2
-    assert '["/usr/bin/nice", "-n", str(NICE)] + command' not in quelle
+@pytest.mark.parametrize("teile", [1, 2])
+def test_laeufe_nutzen_mit_vorrang(tmp_path, monkeypatch, teile):
+    """Den Startbefehl am Übergang zum Betriebssystem prüfen, auch bei Aufteilung."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("STUDIO_CI_ROLLE", raising=False)
+    m = _lade("studio_ci_start", "studio-ci")
+    m.VORRANG_DATEI = tmp_path / "takt.lock"
+    m.ensure_dirs()
+    ordner = m.WS / "labor" / "tests"
+    ordner.mkdir(parents=True)
+    (ordner / "test_a.py").touch()
+    (ordner / "test_b.py").touch()
+    tp = tmp_path / "taskpolicy"
+    tp.touch()
+    m.TASKPOLICY = str(tp)
+    befehle = []
+
+    def start(cmd, **kwargs):
+        befehle.append(cmd)
+        raise Weiter()
+
+    monkeypatch.setattr(m.subprocess, "Popen", start)
+    with pytest.raises(Weiter):
+        m.main(["run", "labor", ".", "none", "60", "1", "0", f"teile={teile}", "--", "pytest"])
+    assert befehle == [[str(tp), "-c", "utility", "/usr/bin/nice", "-n", str(m.NICE), "pytest"]
+                        + (["tests/test_a.py"] if teile > 1 else [])]
 
 
 # --------------------------------------------------------------------------- c) Sperre am Kern

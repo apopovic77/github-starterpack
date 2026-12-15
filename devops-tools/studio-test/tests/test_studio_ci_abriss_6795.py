@@ -59,7 +59,8 @@ def _warten(bedingung, frist=FRIST_S):
 
 
 class Umgebung:
-    def __init__(self, tmp_path: Path):
+    def __init__(self, tmp_path: Path, kurz=False):
+        self.art = "kurz" if kurz else "run"
         self.home = tmp_path / "home"
         self.pids = tmp_path / "pids"
         self.pids.mkdir()
@@ -71,12 +72,14 @@ class Umgebung:
         self.env = {**os.environ, "HOME": str(self.home), "STUDIO_CI_VORRANG": str(tmp_path / "takt.lock"),
                     "STUDIO_CI_SLOTS": "1", "PYTHONDONTWRITEBYTECODE": "1"}
         self.env.pop("STUDIO_CI_ROLLE", None)
+        if kurz:
+            self.env["STUDIO_CI_KURZ"] = "1"
 
     def befehl(self, teile: int, detach: str = "0"):
         """Jeder Teil schreibt seine PID nach pids/, dann schlaeft er 60 s."""
         code = (f"import os, time; open(os.path.join({str(self.pids)!r}, str(os.getpid())), 'w').close(); "
                 "time.sleep(60)")
-        kopf = ["run", "ws1", ".", "none", "60", "5", detach] + ([f"teile={teile}"] if teile > 1 else [])
+        kopf = [self.art, "ws1", ".", "none", "60", "5", detach] + ([f"teile={teile}"] if teile > 1 else [])
         return [sys.executable, str(STUDIO_CI)] + kopf + ["--", sys.executable, "-c", code]
 
     def teil_pids(self):
@@ -121,9 +124,10 @@ def _aufraeumen(p, pids):
     p.wait(timeout=10)
 
 
+@pytest.mark.parametrize("kurz", [False, True])
 @pytest.mark.parametrize("teile", [2, 1])
-def test_abriss_der_verbindung_beendet_teile_und_gibt_den_arbeitsbereich_frei(tmp_path, teile):
-    u = Umgebung(tmp_path)
+def test_abriss_der_verbindung_beendet_teile_und_gibt_den_arbeitsbereich_frei(tmp_path, teile, kurz):
+    u = Umgebung(tmp_path, kurz=kurz)
     p = _starten(u, teile)
     pids = u.teil_pids()
     try:
@@ -135,6 +139,10 @@ def test_abriss_der_verbindung_beendet_teile_und_gibt_den_arbeitsbereich_frei(tm
         assert p.returncode == 143
         assert u.meta()["status"] == "abgebrochen" and u.meta()["rc"] == 143
         assert "Verbindung zum Client weg" in u.log()
+        if kurz:
+            assert u.meta()["kurz"] is True
+            with open(u.home / "ci" / "slots" / "kurz.lock", "r+") as platz:
+                fcntl.flock(platz, fcntl.LOCK_EX | fcntl.LOCK_NB)
     finally:
         _aufraeumen(p, pids)
 
@@ -236,6 +244,9 @@ def test_abbruch_waehrend_des_starts_laesst_kein_kind_zurueck(ci_signale, tmp_pa
     kinder = []
 
     def popen(*a, **k):
+        # Nur die Teile ersetzen. Auch ps_tabelle und _kind_beendet starten ps über Popen.
+        if "STUDIO_TEIL" not in (k.get("env") or {}):
+            return echt(*a, **k)
         p = echt([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True,
                  stdout=k.get("stdout"), stderr=k.get("stderr"))
         kinder.append(p)
