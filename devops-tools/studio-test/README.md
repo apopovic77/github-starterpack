@@ -177,6 +177,25 @@ auf. Dann baut studio-ci ohne Vorgabe und schreibt einen Hinweis in die Ausgabe.
   - agentos-release lief bis 02.12.2026 16:02Z mit 16. Die Release-Suite brauchte höchstens 2,8, 3,1 und 3,1 GB (6 Teile).
   - Sicherung des alten Schlüssels: `/var/root/agentos-release-authorized_keys.vor-4720c-*`.
 
+### Abbruch und Abriss (#6795, 15.12.2026)
+
+- **Abriss der Verbindung:** Ohne `--detach` hängt ein Lauf am ssh-Kanal (ohne pty, sshd schickt beim Abriss kein
+  Signal). Ein Wächter prüft alle 0,5 s, ob stdout aufgelegt ist (`poll()` meldet `POLLHUP`, unter Linux `POLLERR`)
+  oder der Elternprozess 1 geworden ist. Dann gehen stdout und stderr nach `/dev/null` (das Lauf-Log schreibt weiter),
+  ins Log kommt „Verbindung zum Client weg, Lauf wird beendet (#6795)“, und der Lauf beendet sich wie bei einem SIGTERM.
+  Ein Schreibfehler auf stdout löst dasselbe aus. Gemessen auf studio am 15.12.: binnen 0,5 s nach dem Abriss.
+- **Signale:** SIGTERM, SIGHUP und SIGINT beenden einen Lauf über `Abbruch` (rc 143): alle Teile samt Gruppen und
+  Nachkommen, wie der Speicherwächter sie kennt (TERM, nach 5 s KILL), dann Platz, Arbeitsbereich, `tmp` und Meta
+  frei, Status `abgebrochen`. Auch ein Lauf, der noch auf Platz oder Arbeitsbereich wartet, endet so. Gilt auch für
+  `--detach`, dort aber nur bei einem bewussten `kill`: Ein `--detach`-Lauf hängt nicht am Kanal.
+- **Halter des Arbeitsbereichs:** Wer `ws/<bereich>.lock` hält, schreibt seine Lauf-ID hinein. Ein Lauf, der wartet,
+  schreibt einmal „Arbeitsbereich <bereich> belegt von Lauf <id>, warte …“ ins Log.
+- **Grenze:** SIGKILL auf `studio-ci` selbst lässt sich nicht abfangen; dann bleiben die Teile wie vor #6795.
+- **Anlass:** Am 15.12. lief eine in GitHub abgebrochene Takt-Suite auf studio 17 min weiter, hielt den Arbeitsbereich
+  `release-cloud-api` und ließ fünf Teile als Waisen zurück (Cloud-release, #6795).
+- **Rückweg:** die vorige `studio-ci` zurück an ihren Ort (Punkt 2 unter „Einrichtung auf studio“). Zuletzt geprobt:
+  noch nicht.
+
 ### Vorrang der Takt-Suite (#6518, 13.12.2026)
 
 Jeder Benutzer hat eigene Plätze. Ohne Abstimmung verdrängten Entwicklungsläufe (`agentos-ci`) die Takt-Suite (`agentos-release`), Teile liefen in die Grenze von 1800 s.
