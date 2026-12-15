@@ -59,6 +59,7 @@ MAX_SLOTS = int(os.environ.get("STUDIO_CI_SLOTS", "3"))
 NICE = int(os.environ.get("STUDIO_CI_NICE", "10"))
 MAX_TIMEOUT = 30 * 60
 MAX_TAKT_TIMEOUT = 45 * 60
+MAC_TIMEOUT = 10 * 60           # gemeinsame Bausperre einschließlich Einrichtung (#6836)
 KURZ_TIMEOUT = 300
 KURZ_TEILE = 4
 # #6518: Vorrang der Takt-Suite. Jeder Benutzer hat eigene Plaetze (~/ci/slots), die Takt-Suite (eigener Benutzer)
@@ -1216,6 +1217,9 @@ def cmd_run(args, from_gate, kurz=False):
     if mac_rolle():
         # Ein Auftrag unter der Bausperre. Die Dateiauswahl bleibt auch bei Aufteilung erhalten.
         teile = min(teile, KURZ_TEILE)
+        timeout = min(timeout, MAC_TIMEOUT)
+        if timeout <= 0:
+            die("mac: Zeitlimit muss positiv sein")
         wait_max = 0
     ensure_dirs()
     root = WS / ws
@@ -1230,7 +1234,7 @@ def cmd_run(args, from_gate, kurz=False):
     meta = {"id": run_id, "ws": ws, "sub": sub, "cmd": command, "teile": teile, "start": time.time(),
             "status": "läuft"}
     if mac_rolle():
-        meta["ort"] = "mac"
+        meta.update(ort="mac", timeout=timeout)
     if kurz:
         meta.update(kurz=True, timeout=timeout)
     (RUNS / f"{run_id}.json").write_text(json.dumps(meta))

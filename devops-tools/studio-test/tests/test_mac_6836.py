@@ -175,6 +175,42 @@ def test_unter_bausperre(mac, tmp_path, art):
         f"tests/test_{i}.py" for i in range(9)]
 
 
+@pytest.mark.parametrize("art,angefordert,frist", [
+    ("run", 1800, 600), ("run", 45, 45), ("kurz", 1800, 300),
+])
+def test_mac_zeitlimit_beim_start(mac, monkeypatch, art, angefordert, frist):
+    aufrufe = []
+
+    def erfassen(run_id, meta, root, workdir, setup, command, timeout, wait_max, out, teile):
+        aufrufe.append((timeout, wait_max))
+        return 0
+
+    monkeypatch.setattr(mac, "execute", erfassen)
+    assert mac.main(["mac-" + art, *_befehl(zeit=angefordert)[1:]], from_gate=True) == 0
+    assert aufrufe == [(frist, 0)]
+
+
+def test_mac_zeitlimit_beendet_schon_die_einrichtung(mac, monkeypatch, tmp_path):
+    einrichtung = tmp_path / "einrichten.py"
+    einrichtung.write_text(f"""import runpy, sys, time
+from pathlib import Path
+run = runpy.run_path({mac.__file__!r})['main']
+def warten(*args, **kwargs):
+    Path("eingerichtet").touch()
+    time.sleep(20)
+    return {{}}
+run.__globals__['prepare_python'] = warten
+sys.exit(run(sys.argv[1:]))
+""")
+    monkeypatch.setattr(mac, "__file__", str(einrichtung))
+    monkeypatch.setattr(mac, "MAC_TIMEOUT", 2)
+    args = _befehl(zeit=1800)
+    args[3] = "python"
+    assert mac.main(["mac-run", *args[1:]], from_gate=True) == 124
+    assert (mac.WS / "labor" / "eingerichtet").exists()
+    assert _meta(mac)["timeout"] == 2
+
+
 @pytest.mark.parametrize("fall", ["last", "fehler", "belegt", "vorrang", "pfad", "sperre"])
 def test_mac_nimmt_nichts(mac, tmp_path, monkeypatch, capsys, fall):
     if fall == "last":

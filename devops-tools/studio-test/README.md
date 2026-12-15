@@ -247,9 +247,13 @@ Bei einem alten Empfänger auf studio bleibt der bisherige Zielrechner erhalten.
 - Die Ein-Minuten-Last darf höchstens 6 sein. Der Empfänger prüft sie vor dem Abgleich, vor dem
   Start und erneut unter der Bausperre. Unbekannte Last, belegte Sperre oder wartender Vorrang
   zählen als belegt. Ein Lauf bekommt die Sperre mit `--warten 0`, höchstens vier Teile,
-  `taskpolicy -b` und nice 19. Einrichtung und Test teilen sich die Frist. Die Übertragung
-  hat je Versuch einen eigenen Arbeitsbereich. Auch auf mac regelmäßig `studio-ci aufraeumen`
-  ausführen. Für abgelöste Läufe wählt die Kennung mit `mac-` bei `status` und `log` den Mac.
+  `taskpolicy -b` und nice 19. Der Mac-Empfänger begrenzt die Laufzeit ab Einrichtung auf
+  höchstens 600 Sekunden, bei Kurzläufen auf 300 Sekunden. Eine kürzere Vorgabe bleibt erhalten.
+  Bei Fristablauf endet der Lauf mit 124. Abbruch und Freigabe der Sperre können noch Zeit brauchen.
+  Die Übertragung hat je Versuch einen eigenen Arbeitsbereich. Auf mac vor dem Einschalten
+  `studio-ci aufraeumen` regelmäßig über launchd mit kleinem `STUDIO_CI_WS_GB` einrichten.
+  Das erfasst auch abgebrochene Übertragungen. Die Schonfrist von zwei Stunden gilt weiterhin.
+  Für abgelöste Läufe wählt die Kennung mit `mac-` bei `status` und `log` den Mac.
 - Sind beide Rechner schon bei der Abfrage belegt, rechnet ein normaler Vordergrundlauf am Kern.
   Kurzläufe und Hintergrundläufe bleiben dann bei studio. Die Abfrage reserviert keinen Platz.
   Gewinnt zwischen Abfrage und Start ein Bau die Sperre, kann der Lauf noch mit 75 enden. Ab dem

@@ -244,6 +244,9 @@ def test_abbruch_waehrend_des_starts_laesst_kein_kind_zurueck(ci_signale, tmp_pa
     kinder = []
 
     def popen(*a, **k):
+        # Nur die Teile ersetzen. Auch ps_tabelle und _kind_beendet starten ps über Popen.
+        if "STUDIO_TEIL" not in (k.get("env") or {}):
+            return echt(*a, **k)
         p = echt([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True,
                  stdout=k.get("stdout"), stderr=k.get("stderr"))
         kinder.append(p)
