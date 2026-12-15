@@ -18,7 +18,7 @@ Das Skript prüft den Ausgangsstand, rollt aus, prüft Health, den laufenden Com
 
 ## Einrichten
 
-1. `klein.conf.beispiel` nach `.devops/klein.conf` kopieren und anpassen. Der Health-Endpunkt muss den laufenden Commit nennen.
+1. `klein.conf.beispiel` nach `.devops/klein.conf` kopieren und anpassen. Der Health-Endpunkt muss den laufenden Commit nennen. Viele Repos schließen `.devops/*` in der `.gitignore` aus: dann dort `!.devops/klein.conf` ergänzen und mit `git ls-files .devops/klein.conf` nachsehen, ob die Datei wirklich im Repo ist.
 2. Vor dem ersten echten Einsatz den Rückweg belegen: einmal mit `PROBE_ROT=1` ausrollen. Erwartet sind Exit 4 und der alte Inhalt live.
 
 ## Neustart ohne Ausfall
