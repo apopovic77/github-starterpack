@@ -25,6 +25,7 @@ import json
 import os
 import re
 import resource
+import select
 import shlex
 import shutil
 import signal
@@ -73,6 +74,13 @@ MIN_SPEICHER_GB = 0.05
 SPEICHER_INTERVALL = 2.0
 TERM_WARTEN_S = 5.0
 RC_SPEICHER = 123
+# #6795 (Cloud-release, 15.12.2026): Ohne --detach haengt ein Lauf am ssh-Kanal ohne pty. Reisst er ab (Job in GitHub
+# abgebrochen), schickt sshd kein Signal, und studio-ci merkte es erst beim naechsten Schreiben; bis dahin hielt es
+# Platz und Arbeitsbereich, danach blieben die Teile als Waisen stehen. Gemessen auf studio am 15.12. 13:12Z: binnen
+# 0,5 s nach dem Abriss ist getppid() 1 und poll() auf stdout meldet POLLHUP (Linux: POLLERR).
+RC_ABBRUCH = 143                              # Lauf abgebrochen: Signal an studio-ci oder Client weg
+ABRISS_INTERVALL = 0.5
+ABRISS_EREIGNISSE = select.POLLHUP | select.POLLERR | select.POLLNVAL
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 RUN_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 REL_RE = re.compile(r"^(?!/)(?!.*\.\.)[A-Za-z0-9._/-]{0,200}$")
@@ -307,9 +315,29 @@ class Lock:
     FIFO; ein Link, eine FIFO oder ein Hardlink wirft. Entfernt der Aufräumer die Datei, während wir warten (#6698),
     sperrt der Wartende danach die neue: sonst kämen zwei Läufe zugleich hinein."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, kennung: str = "", beim_warten=None):
         self.path = path
         self.fd = None
+        self.kennung = kennung if RUN_RE.match(kennung or "") else ""
+        self.beim_warten = beim_warten
+
+    @staticmethod
+    def halter(fd: int) -> str:
+        """Lauf-ID, die der Halter in die Sperrdatei geschrieben hat (#6795), sonst „unbekannt“."""
+        try:
+            text = os.pread(fd, 64, 0).decode("ascii", "replace").strip()
+        except OSError:
+            return "unbekannt"
+        return text if RUN_RE.match(text) else "unbekannt"
+
+    def _sperren(self, fd: int) -> None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if self.beim_warten is not None:
+                self.beim_warten(self.halter(fd))
+        fcntl.flock(fd, fcntl.LOCK_EX)
 
     @staticmethod
     def _eigene(st) -> None:
@@ -321,7 +349,7 @@ class Lock:
             fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
             try:
                 self._eigene(os.fstat(fd))
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                self._sperren(fd)
                 offen = os.fstat(fd)
                 try:
                     pfad = os.stat(self.path, follow_symlinks=False)
@@ -331,6 +359,9 @@ class Lock:
                                                                                            offen.st_ino):
                     self._eigene(offen)
                     self.fd = fd
+                    if self.kennung:                # #6795: wer haelt, steht in der Datei
+                        os.ftruncate(fd, 0)
+                        os.pwrite(fd, self.kennung.encode(), 0)
                     return self
             except BaseException:
                 os.close(fd)
@@ -339,6 +370,8 @@ class Lock:
 
     def __exit__(self, *a):
         try:
+            if self.kennung:
+                os.ftruncate(self.fd, 0)
             fcntl.flock(self.fd, fcntl.LOCK_UN)
         finally:
             os.close(self.fd)
@@ -828,6 +861,104 @@ class SpeicherWaechter:
                     time.sleep(0.2)
 
 
+# --------------------------------------------------------------------------- Abbruch (#6795)
+
+class Abbruch(SystemExit):
+    """Ein Signal an studio-ci oder der Abriss der Verbindung beendet den Lauf. Als SystemExit laeuft er durch alle
+    finally-Zweige: Teile beenden, Platz, Arbeitsbereich, tmp und Meta freigeben."""
+
+
+_ABBRUCH = {"geworfen": False, "grund": ""}
+_ABRISS = threading.Event()
+
+
+def _abbruch_signal(signum, _frame):
+    if _ABBRUCH["geworfen"]:                    # schon im Abbruch: das Aufraeumen nicht unterbrechen
+        return
+    _ABBRUCH["geworfen"] = True
+    _ABBRUCH["grund"] = _ABBRUCH["grund"] or signal.Signals(signum).name
+    raise Abbruch(RC_ABBRUCH)
+
+
+def abbruch_vorbereiten():
+    """SIGTERM, SIGHUP und SIGINT beenden einen Lauf ueber Abbruch (nur im Hauptfaden, vor execute)."""
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, _abbruch_signal)
+
+
+def client_weg(out=None):
+    """Der Client eines Laufs ohne --detach ist weg. stdout und stderr gehen ab jetzt nach /dev/null (das Lauf-Log
+    schreibt weiter), dann beendet ein SIGTERM den Lauf ueber Abbruch. Mehrfacher Aufruf schadet nicht."""
+    if _ABRISS.is_set():
+        return
+    _ABRISS.set()
+    _ABBRUCH["grund"] = _ABBRUCH["grund"] or "client_weg"
+    leer = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(leer, 1)
+        os.dup2(leer, 2)
+    finally:
+        os.close(leer)
+    if out is not None:
+        log(out, "Verbindung zum Client weg, Lauf wird beendet (#6795)")
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+class AbrissWaechter:
+    """Bemerkt binnen ABRISS_INTERVALL, dass der Client weg ist: poll() auf stdout meldet POLLHUP, POLLERR oder
+    POLLNVAL, oder der Elternprozess ist 1 geworden (war er es schon vorher, zaehlt nur poll). Dann `beim_abriss`."""
+
+    def __init__(self, beim_abriss, fd: int = 1, intervall: float = ABRISS_INTERVALL):
+        self.fd = fd
+        self.intervall = intervall
+        self.beim_abriss = beim_abriss
+        self.ppid0 = os.getppid()
+        self._poll = select.poll()
+        self._poll.register(fd, ABRISS_EREIGNISSE)
+        self._halt = threading.Event()
+        self._faden = threading.Thread(target=self._laufen, daemon=True)
+        self.abgerissen = False
+
+    def pruefen(self) -> bool:
+        if self.ppid0 != 1 and os.getppid() == 1:
+            return True
+        return any(ev & ABRISS_EREIGNISSE for _fd, ev in self._poll.poll(0))
+
+    def start(self):
+        self._faden.start()
+        return self
+
+    def stop(self):
+        self._halt.set()
+
+    def _laufen(self):
+        while not self._halt.wait(self.intervall):
+            if self.pruefen():
+                self.abgerissen = True
+                self.beim_abriss()
+                return
+
+
+def reste_beenden(procs, waechter, out, grund: str) -> None:
+    """Beendet alles, was zum Lauf gehoert und noch laeuft: die Startprozesse, ihre Gruppen und Nachkommen, wie der
+    Speicherwaechter sie kennt (TERM, TERM_WARTEN_S, frische Messung, KILL)."""
+    try:
+        lauf, _kb = waechter.messen(waechter._ps())
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        log(out, f"Aufraeumen: ps nicht lesbar ({e}), nur die Gruppen der Teile")
+        lauf = set()
+    lauf |= {p.pid for p in procs if p.poll() is None}
+    if not lauf:
+        return
+    log(out, f"{grund}: {len(lauf)} Prozesse des Laufs werden beendet")
+    waechter._beenden(lauf)
+    for p in procs:
+        try:
+            p.wait(timeout=TERM_WARTEN_S)
+        except subprocess.TimeoutExpired:
+            log(out, f"Prozess {p.pid} endet nicht")
+
+
 # --------------------------------------------------------------------------- Slots
 
 def rolle() -> str:
@@ -929,6 +1060,7 @@ def cmd_run(args, from_gate):
     meta = {"id": run_id, "ws": ws, "sub": sub, "cmd": command, "teile": teile, "start": time.time(),
             "status": "läuft"}
     (RUNS / f"{run_id}.json").write_text(json.dumps(meta))
+    waechter = None
     if detach == "1":
         pid = os.fork()
         if pid:
@@ -943,23 +1075,41 @@ def cmd_run(args, from_gate):
         out = sys.stdout
     else:
         out = Tee(sys.stdout, open(RUNS / f"{run_id}.log", "w", buffering=1))
-    rc = execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out, teile)
+        out.beim_fehler = lambda: client_weg(out)
+        waechter = AbrissWaechter(lambda: client_weg(out)).start()      # #6795, nur ohne --detach
+    abbruch_vorbereiten()
+    try:
+        rc = execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out, teile)
+    finally:
+        if waechter is not None:
+            waechter.stop()
     if detach == "1":
         os._exit(rc)
     return rc
 
 
 class Tee:
+    """Schreibt in stdout und das Lauf-Log. Ein Schreibfehler auf stdout (BrokenPipe: Client weg, #6795) ruft
+    `beim_fehler`; das Log schreibt weiter."""
+
     def __init__(self, *s):
         self.s = s
+        self.beim_fehler = None
+
+    def _je(self, wie):
+        for i, x in enumerate(self.s):
+            try:
+                wie(x)
+            except OSError:
+                if i != 0 or self.beim_fehler is None:
+                    raise
+                self.beim_fehler()
 
     def write(self, d):
-        for x in self.s:
-            x.write(d)
+        self._je(lambda x: x.write(d))
 
     def flush(self):
-        for x in self.s:
-            x.flush()
+        self._je(lambda x: x.flush())
 
     def fileno(self):
         return self.s[0].fileno()
@@ -1001,9 +1151,15 @@ def run_parts(run_id, workdir, command, env, run_tmp, parts, timeout, out):
         procs.append((k, p, logf, len(files)))
     log(out, f"{len(parts)} Teile gestartet ({sum(n for *_, n in procs)} Dateien)")
     waechter = SpeicherWaechter([p.pid for _k, p, _logf, _n in procs], speicher_grenze_gb(), out).start()
+    fertig = False
     try:
-        return _teile_abwarten(run_id, procs, t0, timeout, out, waechter)
+        rc = _teile_abwarten(run_id, procs, t0, timeout, out, waechter)
+        fertig = True
+        return rc
     finally:
+        # #6795: Endet der Lauf mit einer Ausnahme (Abbruch, Client weg, Fehler), laufen die Teile sonst weiter.
+        if not fertig or any(p.poll() is None for _k, p, _logf, _n in procs):
+            reste_beenden([p for _k, p, _logf, _n in procs], waechter, out, "Abbruch")
         waechter.stop()
 
 
@@ -1055,15 +1211,18 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
         # Kein Platz oder Takt-Suite: Der Lauf hat nie begonnen. Status nicht auf „läuft“ stehen lassen (#6518).
         if vorrang_fh is not None:
             vorrang_fh.close()
-        meta.update({"status": "abgewiesen", "rc": e.code if isinstance(e.code, int) else 1, "ende": time.time()})
+        meta.update({"status": "abgebrochen" if isinstance(e, Abbruch) else "abgewiesen",
+                     "rc": e.code if isinstance(e.code, int) else 1, "ende": time.time()})
         (RUNS / f"{run_id}.json").write_text(json.dumps(meta))
         raise
     rc = 1
-    abgewiesen = False
+    abgewiesen = abgebrochen = False
     # Eigenes TMPDIR je Lauf: Parallele Läufe teilen sich sonst z. B. $TMPDIR/daten (cloud-api).
     run_tmp = CI / "tmp" / run_id
     try:
-        with Lock(root.parent / f"{root.name}.lock"):
+        def warten(halter):
+            log(out, f"Arbeitsbereich {root.name} belegt von Lauf {halter}, warte …")
+        with Lock(root.parent / f"{root.name}.lock", run_id, warten):
             if not takt and takt_laeuft():              # Takt begann waehrend des Wartens auf den Arbeitsbereich
                 abgewiesen = True
                 log(out, TAKT_GRUND)
@@ -1103,8 +1262,10 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
             reader = threading.Thread(target=pump, daemon=True)
             reader.start()
             waechter = SpeicherWaechter([p.pid], speicher_grenze_gb(), out).start()
+            fertig = False
             try:
                 rc = p.wait(timeout=timeout)
+                fertig = True
             except subprocess.TimeoutExpired:
                 for sig in (signal.SIGTERM, signal.SIGKILL):
                     try:
@@ -1117,7 +1278,10 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
                         continue
                 log(out, f"Zeitlimit {timeout} s überschritten, abgebrochen")
                 rc = 124
+                fertig = True
             finally:
+                if not fertig or p.poll() is None:          # #6795: Abbruch, Client weg, Fehler
+                    reste_beenden([p], waechter, out, "Abbruch")
                 waechter.stop()
             if waechter.ausgeloest:
                 rc = RC_SPEICHER
@@ -1125,12 +1289,16 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
             log(out, f"Ende rc={rc} nach {time.time() - t0:.1f} s")
     except SystemExit as e:
         rc = e.code if isinstance(e.code, int) else 1
+        if isinstance(e, Abbruch):
+            abgebrochen = True
+            log(out, f"Lauf abgebrochen ({_ABBRUCH['grund'] or 'Signal'}), rc {rc}")
     finally:
         slot_fh.close()
         if vorrang_fh is not None:
             vorrang_fh.close()                          # gibt den Vorrang frei (#6518)
         shutil.rmtree(run_tmp, ignore_errors=True)
-        meta.update({"status": "abgewiesen" if abgewiesen else "fertig", "rc": rc, "ende": time.time()})
+        meta.update({"status": "abgewiesen" if abgewiesen else "abgebrochen" if abgebrochen else "fertig", "rc": rc,
+                     "ende": time.time()})
         (RUNS / f"{run_id}.json").write_text(json.dumps(meta))
     return rc
 
