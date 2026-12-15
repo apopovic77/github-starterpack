@@ -193,8 +193,15 @@ auf. Dann baut studio-ci ohne Vorgabe und schreibt einen Hinweis in die Ausgabe.
 - **Grenze:** SIGKILL auf `studio-ci` selbst lässt sich nicht abfangen; dann bleiben die Teile wie vor #6795.
 - **Anlass:** Am 15.12. lief eine in GitHub abgebrochene Takt-Suite auf studio 17 min weiter, hielt den Arbeitsbereich
   `release-cloud-api` und ließ fünf Teile als Waisen zurück (Cloud-release, #6795).
-- **Rückweg:** die vorige `studio-ci` zurück an ihren Ort (Punkt 2 unter „Einrichtung auf studio“). Zuletzt geprobt:
-  noch nicht.
+- **Eingespielt am 15.12.2026** (dev 537bf9f4, mit #40): `studio-ci` `ff8f610d…` auf studio um 15:52:17Z (Sicherung
+  `/Users/agentos-ci/bin/studio-ci.vor-6795-20261215T155217Z`), Client `/usr/local/bin/studio-test` `cb7a0624…` am Kern um
+  15:52:23Z (Sicherung `/root/backups/studio-test/studio-test.vor-6795-20261215T155223Z`). Proben am echten Weg: Client
+  um 15:53:41Z getötet, Lauf 1 s später `abgebrochen` (rc 143), keine Teile mehr, Sperre frei; SIGTERM auf `studio-ci`
+  15:54:21Z, nach 2 s beendet, Client rc 143; `--detach` lief nach dem Trennen weiter (Halter-ID in der Sperrdatei) und
+  räumte bei SIGTERM in 2 s auf.
+- **Rückweg:** die vorige `studio-ci` zurück an ihren Ort (Punkt 2 unter „Einrichtung auf studio“), Client am Kern aus der
+  Sicherung. Zuletzt geprobt am 15.12.2026: zurück 16:27:01Z (studio `bacda57f`) und 16:27:03Z (Client `7eb5e712`),
+  `studio-test ping` ok; wieder vor 16:27:05Z (`ff8f610d`) und 16:27:06Z (`cb7a0624`), `ping` ok.
 
 ### Vorrang der Takt-Suite (#6518, 13.12.2026)
 
