@@ -204,6 +204,39 @@ bleibt lokal. Die Kombination `--kurz --local` ist ungültig.
   Zurück mit `STUDIO_CI_KURZ=0` für neue Aufrufe, für den vollständigen Rückweg beide Programme
   aus der Sicherung herstellen. Zuletzt geprobt im Labor mit `tests/test_kurzlauf_6836.py`.
 
+### Bei belegtem Platz ausweichen (#6836)
+
+Der Client am Kern fragt vor der Übertragung, ob auf studio ein Platz für die gewählte Laufart frei
+ist. Für normale Läufe zählt auch der Vorrang der Takt-Suite. Erst bei Belegung oder SSH-Fehler 255
+fragt er den zweiten Empfänger `mac-ci`. Allein dessen Antwort `mac-frei` mit Status 0 wählt ihn aus.
+Bei einem alten Empfänger auf studio bleibt der bisherige Zielrechner erhalten.
+
+- Die Verteilung ist am Kern mit `STUDIO_TEST_MAC=1` einzuschalten. Ohne Schalter und mit
+  `STUDIO_TEST_MAC=0` bleibt sie aus. Bei `--streng`, festem `STUDIO_TEST_HOST`, `--local`, im
+  Trockenlauf oder während einer Pause greift sie ebenfalls nicht. Eine vorhandene Sperre für
+  studio gilt vor der Ortswahl.
+- Auf mac braucht es einen eigenen SSH-Zugang mit Zwangsbefehl `studio-ci gate`, isoliertem
+  Benutzer und denselben Ausschlüssen wie auf studio. Der Zwangsbefehl setzt `STUDIO_CI_ROLLE=mac`,
+  `STUDIO_CI_SCHWER` auf das vorhandene Programm `agentos-schwer` und `AGENTOS_SCHWER_ORDNER` auf
+  das Verzeichnis der gemeinsamen Bausperre. Beide Pfade müssen absolut sein. Der Benutzer braucht
+  Zugriff auf die bestehende Sperre und die Halter- und Vorrangvermerke. Ein eigener leerer
+  Sperrordner würde den Kundenlauf nicht schützen. Vor dem Einschalten die gegenseitige Sperrwirkung
+  mit einem harmlosen Auftrag nachweisen. Der Kurzplatz braucht auch hier `STUDIO_CI_KURZ=1`.
+- Die Ein-Minuten-Last darf höchstens 6 sein. Der Empfänger prüft sie vor dem Abgleich, vor dem
+  Start und erneut unter der Bausperre. Unbekannte Last, belegte Sperre oder wartender Vorrang
+  zählen als belegt. Ein Lauf bekommt die Sperre mit `--warten 0`, höchstens vier Teile,
+  `taskpolicy -b` und nice 19. Einrichtung und Test teilen sich die Frist. Die Übertragung
+  hat je Versuch einen eigenen Arbeitsbereich. Auch auf mac regelmäßig `studio-ci aufraeumen`
+  ausführen. Für abgelöste Läufe wählt die Kennung mit `mac-` bei `status` und `log` den Mac.
+- Sind beide Rechner schon bei der Abfrage belegt, rechnet ein normaler Vordergrundlauf am Kern.
+  Kurzläufe und Hintergrundläufe bleiben dann bei studio. Die Abfrage reserviert keinen Platz.
+  Gewinnt zwischen Abfrage und Start ein Bau die Sperre, kann der Lauf noch mit 75 enden. Ab dem
+  SSH-Startauftrag wird im verteilten Betrieb kein zweiter Test gestartet, auch bei 75 oder
+  Verbindungsabbruch. Erst den Stand prüfen.
+- Tests in `tests/test_mac_6836.py` mit Ersatz für SSH, Last und Bausperre. Rückweg mit
+  `STUDIO_TEST_MAC=0` am Kern, laufende Aufträge bis zum Ende belassen, danach die gesicherten
+  Programme wiederherstellen. Der gemeinsame Rückweg im Betrieb steht noch aus.
+
 ### Vorrang der Takt-Suite (#6518, 13.12.2026)
 
 Jeder Benutzer hat eigene Plätze. Ohne Abstimmung verdrängten Entwicklungsläufe (`agentos-ci`) die Takt-Suite (`agentos-release`), Teile liefen in die Grenze von 1800 s.

@@ -21,6 +21,7 @@ import errno
 import fcntl
 import fnmatch
 import hashlib
+import io
 import json
 import os
 import re
@@ -265,6 +266,8 @@ def gate():
     if grund:
         die(f"ungesund, kein Lauf: {grund}", RC_UNGESUND)
     if argv and argv[0] in ("rsync", "/usr/bin/rsync", "/opt/homebrew/bin/rsync"):
+        if mac_rolle() and not mac_frei():
+            die("Mac belegt, kein Abgleich", RC_VORRANG)
         gate_rsync(argv[1:])
     elif argv and argv[0] in ("studio-ci", str(Path(__file__).resolve())):
         sys.exit(main(argv[1:], from_gate=True) or 0)
@@ -906,8 +909,67 @@ def take_slot(out, wait_max, takt_beachten=False, kurz=False):
 
 # --------------------------------------------------------------------------- Befehle
 
+def mac_rolle():
+    return os.environ.get("STUDIO_CI_ROLLE") == "mac"
+
+
+def mac_last_ok():
+    try:
+        return 0 <= os.getloadavg()[0] <= 6
+    except OSError:
+        return False
+
+
+def mac_sperre():
+    """Nur die gemeinsame Bausperre. Keinen Ersatz im eigenen Home anlegen."""
+    wrapper = os.environ.get("STUDIO_CI_SCHWER", "")
+    ordner = os.environ.get("AGENTOS_SCHWER_ORDNER", "")
+    if (not os.path.isabs(wrapper) or not os.path.isabs(ordner)
+            or not os.path.isfile(wrapper) or not os.access(wrapper, os.X_OK)
+            or not os.path.isfile(os.path.join(ordner, "schwer.lock"))):
+        return None
+    return wrapper
+
+
+def mac_frei():
+    wrapper = mac_sperre()
+    if not wrapper or not mac_last_ok():
+        return False
+    try:
+        r = subprocess.run([wrapper, "--status"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    # Bei wartendem Vorrang folgt eine weitere Zeile, auch wenn die Sperre gerade frei ist.
+    return r.returncode == 0 and r.stdout.strip() == b"frei"
+
+
+def angebot(args):
+    """Hinweis vor rsync. Verbindlich entscheidet erst die Sperre beim Start."""
+    if args not in (["run"], ["kurz"]):
+        die("angebot run|kurz")
+    kurz = args == ["kurz"]
+    if rolle() == "takt" or (kurz and os.environ.get("STUDIO_CI_KURZ") != "1"):
+        print("aus")
+        return 0
+    if mac_rolle():
+        print("mac-frei" if mac_frei() else "mac-belegt")
+        return 0
+    try:
+        fh, _, _ = take_slot(io.StringIO(), 0, takt_beachten=not kurz, kurz=kurz)
+    except SystemExit as exc:
+        if exc.code != RC_VORRANG:
+            raise
+        print("studio-belegt")
+    else:
+        fh.close()
+        print("studio-frei")
+    return 0
+
+
 def cmd_run(args, from_gate, kurz=False):
     """run <arbeitsbereich> <unterordner|.> <setup> <timeout> <wartezeit> <detach 0|1> [teile=N] -- <befehl…>"""
+    if mac_rolle() and not mac_frei():
+        die("Mac belegt, kein Lauf", RC_VORRANG)
     if "--" not in args:
         die("run: -- fehlt")
     i = args.index("--")
@@ -933,6 +995,10 @@ def cmd_run(args, from_gate, kurz=False):
     else:
         timeout = min(int(timeout), MAX_TAKT_TIMEOUT if rolle() == "takt" else MAX_TIMEOUT)
     wait_max = min(int(wait_max), 1800)
+    if mac_rolle():
+        # Ein Auftrag unter der Bausperre. Die Dateiauswahl bleibt auch bei Aufteilung erhalten.
+        teile = min(teile, KURZ_TEILE)
+        wait_max = 0
     ensure_dirs()
     root = WS / ws
     # Die Sperre gilt für den ganzen Lauf, mit --detach im Kindprozess (geerbt beim fork), bis der Prozess endet.
@@ -940,11 +1006,13 @@ def cmd_run(args, from_gate, kurz=False):
     workdir = (root / sub).resolve()
     if not str(workdir).startswith(str(root.resolve())) or not workdir.is_dir():
         die(f"run: Ordner {sub} fehlt im Arbeitsbereich")
-    if not kurz and rolle() != "takt" and takt_laeuft():
+    if not kurz and not mac_rolle() and rolle() != "takt" and takt_laeuft():
         die(TAKT_GRUND, RC_VORRANG)                     # vor Lauf-ID und Fork: auch --detach bekommt rc 75 (#6518)
     run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     meta = {"id": run_id, "ws": ws, "sub": sub, "cmd": command, "teile": teile, "start": time.time(),
             "status": "läuft"}
+    if mac_rolle():
+        meta["ort"] = "mac"
     if kurz:
         meta.update(kurz=True, timeout=timeout)
     (RUNS / f"{run_id}.json").write_text(json.dumps(meta))
@@ -1090,8 +1158,11 @@ def vorbereiten(root, workdir, setup, run_tmp, out):
     return env
 
 
-def kurz_rechnen(run_id, root, workdir, setup, teile, *command):
+def kurz_rechnen(run_id, root, workdir, setup, teile, *command, mac=False):
     """Privater Kindprozess, kein Gate-Befehl. Die feste Gruppe behält ihre Priorität auch bei der Aufteilung."""
+    if mac and not mac_last_ok():  # unter der echten Bausperre, noch vor der Einrichtung
+        die("Mac inzwischen belegt", RC_VORRANG)
+    os.environ.pop("AGENTOS_SCHWER_ORDNER", None)
     root, workdir = Path(root), Path(workdir)
     run_tmp = CI / "tmp" / run_id
     env = vorbereiten(root, workdir, setup, run_tmp, sys.stdout)
@@ -1134,10 +1205,12 @@ def kurz_beenden(p, out):
 
 def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out, teile=1):
     kurz = meta.get("kurz") is True
+    mac = mac_rolle()
+    im_kind = kurz or mac
     takt = rolle() == "takt"
     vorrang_fh = vorrang_nehmen(out) if takt else None
     try:
-        if kurz:
+        if im_kind:
             slot_fh, slot, waited = take_slot(out, wait_max, kurz=True)
         else:
             slot_fh, slot, waited = take_slot(out, wait_max, takt_beachten=not takt)
@@ -1154,18 +1227,24 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
     run_tmp = CI / "tmp" / run_id
     try:
         with Lock(root.parent / f"{root.name}.lock"):
-            if not kurz and not takt and takt_laeuft():              # Takt begann waehrend des Wartens auf den Arbeitsbereich
+            if not im_kind and not takt and takt_laeuft():              # Takt begann waehrend des Wartens auf den Arbeitsbereich
                 abgewiesen = True
                 log(out, TAKT_GRUND)
                 raise SystemExit(RC_VORRANG)
-            platz = "Kurzplatz" if kurz else f"Platz {slot}/{MAX_SLOTS}"
+            platz = "Mac" if mac else ("Kurzplatz" if kurz else f"Platz {slot}/{MAX_SLOTS}")
             log(out, f"Lauf {run_id} · {platz} · wartete {waited:.0f} s")
             t0 = time.monotonic()
-            if kurz:
+            if im_kind:
                 # Eine eigene Prozessgruppe für die ganze Arbeit, einschließlich Einrichtung und aller Teile.
-                cmd = mit_vorrang([sys.executable, "-I", "-u", str(Path(__file__).resolve()), "_kurz",
+                cmd = mit_vorrang([sys.executable, "-I", "-u", str(Path(__file__).resolve()), "_mac" if mac else "_kurz",
                                    run_id, str(root), str(workdir), setup, str(teile), *command], kurz=True)
                 env = {"HOME": str(HOME), "PATH": BREW_PATH, "LANG": "en_US.UTF-8"}
+                if mac:
+                    schwer = mac_sperre()
+                    if not schwer:
+                        die("Gemeinsame Bausperre fehlt", RC_VORRANG)
+                    env["AGENTOS_SCHWER_ORDNER"] = os.environ["AGENTOS_SCHWER_ORDNER"]
+                    cmd = [schwer, "--name", f"studio-test:{root.name}", "--warten", "0", "--", *cmd]
                 if "STUDIO_CI_PYTHON" in os.environ:
                     env["STUDIO_CI_PYTHON"] = os.environ["STUDIO_CI_PYTHON"]
             else:
@@ -1177,7 +1256,7 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
                     log(out, f"Ende rc={rc} nach {time.monotonic() - t0:.1f} s")
                     return rc
                 cmd = mit_vorrang(command)
-            p = subprocess.Popen(cmd, cwd=workdir, env=env, stdin=subprocess.DEVNULL if kurz else None,
+            p = subprocess.Popen(cmd, cwd=workdir, env=env, stdin=subprocess.DEVNULL if im_kind else None,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
             def pump():
                 for line in iter(p.stdout.readline, b""):
@@ -1187,12 +1266,13 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
             reader.start()
             waechter = SpeicherWaechter([p.pid], speicher_grenze_gb(), out).start()
             try:
-                rest = max(0, timeout - (time.monotonic() - t0)) if kurz else timeout
+                rest = max(0, timeout - (time.monotonic() - t0)) if im_kind else timeout
                 rc = p.wait(timeout=rest)
             except subprocess.TimeoutExpired:
-                if kurz:
+                if im_kind:
                     kurz_beenden(p, out)
-                    log(out, "Kurzlauf zu lang, bitte mit --normal starten")
+                    if kurz:
+                        log(out, "Kurzlauf zu lang, bitte mit --normal starten")
                 else:
                     for sig in (signal.SIGTERM, signal.SIGKILL):
                         try:
@@ -1570,15 +1650,19 @@ def cmd_aufraeumen(_args):
 def main(argv, from_gate=False):
     # Das Gate zuerst: ensure_dirs() legt Ordner an und hinge selbst, wenn das Volume hängt. gate() prüft vorher
     # (Cloud-Security M2, #4758); gate_rsync und main(…, from_gate=True) rufen ensure_dirs() danach.
-    if argv and argv[0] == "_kurz" and not from_gate:
-        return kurz_rechnen(*argv[1:])
+    if argv and argv[0] in ("_kurz", "_mac") and not from_gate:
+        return kurz_rechnen(*argv[1:], mac=argv[0] == "_mac")
     if argv and argv[0] == "gate" and not from_gate:
         return gate()
     ensure_dirs()
     if not argv:
         die("Befehl fehlt: run|kurz|status|log|ping|aufraeumen")
     cmd, args = argv[0], argv[1:]
-    table = {"kurz": lambda a: cmd_run(a, from_gate, kurz=True),
+    if cmd in ("run", "kurz", "mac-run", "mac-kurz"):
+        if mac_rolle() != cmd.startswith("mac-"):
+            die("Falscher Empfänger", RC_VORRANG)
+        cmd = cmd.split("-")[-1]
+    table = {"angebot": angebot, "kurz": lambda a: cmd_run(a, from_gate, kurz=True),
              "run": lambda a: cmd_run(a, from_gate), "status": cmd_status, "log": cmd_log,
              "ping": cmd_ping, "aufraeumen": cmd_aufraeumen}
     if cmd not in table:

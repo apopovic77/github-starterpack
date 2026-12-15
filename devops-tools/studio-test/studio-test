@@ -59,10 +59,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
 HOST = os.environ.get("STUDIO_TEST_HOST", "studio-ci")
+MAC_HOST = "mac-ci"
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ControlMaster=auto",
             "-o", "ControlPath=~/.ssh/cm-studio-test-%C", "-o", "ControlPersist=15m",
             "-o", "ServerAliveInterval=20"]
@@ -117,8 +119,8 @@ def say(msg):
     sys.stderr.flush()
 
 
-def ssh(args, **kw):
-    return subprocess.run(["ssh"] + SSH_OPTS + [HOST] + args, **kw)
+def ssh(args, host=HOST, **kw):
+    return subprocess.run(["ssh"] + SSH_OPTS + [host] + args, **kw)
 
 
 def repo_root():
@@ -347,16 +349,43 @@ def tracked_data_includes(root: Path):
     return inc
 
 
-def sync(root: Path, ws: str, dry, extra_src: Path = None):
+def sync(root: Path, ws: str, dry, extra_src: Path = None, host=HOST):
     args = ["rsync", "-az", "--delete", "--max-size=50m"] + tracked_data_includes(root) + ["--filter=:- .gitignore"]
     args += [f"--exclude={e}" for e in EXCLUDES]
     args += ["-e", "ssh " + " ".join(shlex.quote(o) for o in SSH_OPTS)]
     if dry:
         args += ["--dry-run", "-v"]  # kein --itemize-changes: das Gate lässt --log-format nicht durch
-    args += [f"{root}/"] + ([str(extra_src)] if extra_src else []) + [f"{HOST}:ws/{ws}/"]
+    args += [f"{root}/"] + ([str(extra_src)] if extra_src else []) + [f"{host}:ws/{ws}/"]
     t0 = time.time()
     rc = subprocess.run(args).returncode
     return rc, time.time() - t0
+
+
+def mac_nutzen(conf):
+    """Erst nach Einrichtung der zusätzlichen Gegenstelle am Kern, nie in der Pipeline."""
+    return (sys.platform == "linux" and os.environ.get("STUDIO_TEST_MAC") == "1"
+            and not conf.get("streng") and "STUDIO_TEST_HOST" not in os.environ)
+
+
+def angebot(host, art):
+    """Einzelne Antwort vor dem Abgleich. Ein unbekannter Empfänger sagt keinen Platz zu."""
+    try:
+        r = ssh(["studio-ci", "angebot", art], host=host, capture_output=True, text=True, timeout=10)
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode == 255:
+        return "nicht-erreichbar"
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def rechenort(kurz, detach):
+    """Erst vor dem Start ausweichen. Nur der normale Vordergrundlauf darf am Kern rechnen."""
+    art = "kurz" if kurz else "run"
+    if angebot(HOST, art) not in ("studio-belegt", "nicht-erreichbar"):
+        return HOST
+    if angebot(MAC_HOST, art) == "mac-frei":
+        return MAC_HOST
+    return HOST if kurz or detach else None
 
 
 def fallback(root: Path, conf, extra, timeout, rc, grund):
@@ -594,6 +623,9 @@ def main():
         say(f"studio gesperrt: {gesperrt()}")
         return SPERR_RC
     if argv and argv[0] in ("status", "log", "ping"):
+        if (len(argv) == 2 and argv[0] in ("status", "log")
+                and re.fullmatch(r"mac-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}", argv[1])):
+            return ssh(["studio-ci", argv[0], argv[1][4:]], host=MAC_HOST).returncode
         r = ssh(["studio-ci"] + argv)
         return r.returncode
     if argv and argv[0] in ("-h", "--help", "help"):
@@ -666,37 +698,51 @@ def main():
     if sperre is not None:
         return fallback(root, conf, extra, timeout, SPERR_RC, f"studio gesperrt ({sperre})")
 
+    verteilen = not dry and mac_nutzen(conf)
+    ziel = rechenort(kurz, detach) if verteilen else HOST
+    if ziel is None:
+        return fallback(root, conf, extra, timeout, FALLBACK_RC, "kein freier Platz auf studio oder mac")
+    mac = ziel == MAC_HOST and verteilen
+    if mac:
+        # Mehrere gleichzeitige Anfragen können dasselbe freie Angebot sehen.
+        ws = f"{ws}-{uuid.uuid4().hex[:12]}"
     extra_src = abgleich_dir(root, ws, conf)
-    rc, dt = sync(root, ws, dry, extra_src)
+    rc, dt = (sync(root, ws, dry, extra_src, host=ziel) if mac else sync(root, ws, dry, extra_src))
     if dry:
         say(f"würde ausführen in {conf['sub']} ({conf['setup']}): {' '.join(conf['cmd'] + extra)}")
         return rc
+    if mac and rc in (75, 255):
+        if detach:
+            return rc
+        return fallback(root, conf, extra, timeout, rc, f"mac vor Laufbeginn ausgefallen (rsync rc={rc})")
     if rc == 255:  # nur ssh nicht erreichbar; rc 12 (z. B. Gate lehnt ab) ist ein Fehler, kein Rückfall
         return fallback(root, conf, extra, timeout, rc, f"studio nicht erreichbar (rsync rc={rc})")
     if rc != 0:
         say(f"Abgleich fehlgeschlagen (rsync rc={rc})")
         return rc
-    say(f"Abgleich {dt:.1f} s → studio:{ws}"
+    say(f"Abgleich {dt:.1f} s → {'mac' if mac else 'studio'}:{ws}"
         + (f" · Versionen wie Produktion: {conf['abgleich']}" if conf.get("abgleich") else ""))
 
     remote = ["studio-ci", "kurz" if kurz else "run", ws, conf["sub"], conf["setup"], str(studio_timeout), str(conf["wait"]),
               "1" if detach else "0"] + ([f"teile={conf['teile']}"] if conf["teile"] > 1 else []) + ["--"] \
         + conf["cmd"] + extra
+    if mac:
+        remote[1] = "mac-" + remote[1]
     remote_str = " ".join(shlex.quote(x) for x in remote)
     LOGDIR.mkdir(parents=True, exist_ok=True)
     if detach:
-        r = ssh([remote_str], capture_output=True, text=True)
+        r = ssh([remote_str], capture_output=True, text=True, **({"host": ziel} if mac else {}))
         if r.returncode != 0:
             sys.stderr.write(r.stderr)
             return r.returncode
-        run_id = r.stdout.strip()
+        run_id = ("mac-" if mac else "") + r.stdout.strip()
         print(run_id)
         say(f"läuft im Hintergrund. Stand: studio-test status {run_id} · Log: studio-test log {run_id}")
         return 0
     t0 = time.time()
     logpath = LOGDIR / f"{time.strftime('%Y%m%d-%H%M%S')}-{ws}.log"
     with open(logpath, "w") as logf:
-        p = subprocess.Popen(["ssh"] + SSH_OPTS + [HOST, remote_str], stdout=subprocess.PIPE,
+        p = subprocess.Popen(["ssh"] + SSH_OPTS + [ziel, remote_str], stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT)
         for line in iter(p.stdout.readline, b""):
             s = line.decode("utf-8", "replace")
@@ -704,9 +750,10 @@ def main():
             sys.stdout.flush()
             logf.write(s)
         rc = p.wait()
-    if rc == FALLBACK_RC:
+    # Nach dem Start ist ein Transportfehler kein Beleg dafür, dass der Test nicht lief.
+    if not verteilen and rc == FALLBACK_RC:
         return fallback(root, conf, extra, timeout, rc, "studio voll belegt")
-    if rc == 255:
+    if not verteilen and rc == 255:
         return fallback(root, conf, extra, timeout, rc, "Verbindung zu studio abgebrochen")
     say(f"rc={rc} · gesamt {time.time() - t0 + dt:.1f} s · Log {logpath}")
     return rc
