@@ -230,7 +230,7 @@ def test_takt_beginnt_waehrend_der_arbeitsbereich_sperre(ci, monkeypatch):
     gehalten = []
 
     class SperreMitTakt:
-        def __init__(self, _pfad):
+        def __init__(self, _pfad, _kennung="", _beim_warten=None):    # #6795: Lauf-ID und Rueckruf fuer den Halter
             pass
 
         def __enter__(self):

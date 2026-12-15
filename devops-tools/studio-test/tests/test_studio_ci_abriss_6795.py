@@ -213,3 +213,76 @@ def test_lock_ohne_kennung_bleibt_wie_bisher(tmp_path):
     pfad = tmp_path / "ws1.lock"
     with ci.Lock(pfad):
         assert pfad.read_text() == ""
+
+
+# --- Cloud-worker2 31872: M1 Abbruch waehrend des Starts, M2 neu vergebene Nummern ----------------------------------
+
+@pytest.fixture
+def ci_signale():
+    """Modul mit den Signalzweigen von studio-ci, danach die alten Handler zurueck."""
+    ci = _laden()
+    alt = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+    ci.abbruch_vorbereiten()
+    yield ci
+    for s, h in alt.items():
+        signal.signal(s, h)
+
+
+@pytest.mark.parametrize("wann", ["vor_dem_zweiten_start", "in_der_startmeldung", "vor_dem_waechter"])
+def test_abbruch_waehrend_des_starts_laesst_kein_kind_zurueck(ci_signale, tmp_path, monkeypatch, wann):
+    ci = ci_signale
+    monkeypatch.setattr(ci, "RUNS", tmp_path)
+    echt = subprocess.Popen
+    kinder = []
+
+    def popen(*a, **k):
+        p = echt([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True,
+                 stdout=k.get("stdout"), stderr=k.get("stderr"))
+        kinder.append(p)
+        if wann == "vor_dem_zweiten_start" and len(kinder) == 1:
+            os.kill(os.getpid(), signal.SIGTERM)    # kommt mitten im Start an, wird bis zur Uebergabe aufgeschoben
+        return p
+
+    monkeypatch.setattr(ci.subprocess, "Popen", popen)
+    echt_log = ci.log
+
+    def log(out, msg):
+        echt_log(out, msg)
+        if wann == "in_der_startmeldung" and "Teile gestartet" in msg:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    monkeypatch.setattr(ci, "log", log)
+    if wann == "vor_dem_waechter":
+        def waechter(*a, **k):
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(1)
+            raise AssertionError("Abbruch kam nicht an")
+        monkeypatch.setattr(ci, "SpeicherWaechter", waechter)
+    import io
+    out = io.StringIO()
+    with pytest.raises(SystemExit) as e:
+        ci.run_parts("20261215-150000-abcdef", tmp_path, ["x"], {}, tmp_path, [["a"], ["b"]], 60, out)
+    assert e.value.code == 143
+    assert kinder and all(p.poll() is not None for p in kinder)
+    assert "Abbruch:" in out.getvalue()
+
+
+def test_belegung_nimmt_keine_neu_vergebene_nummer(ci_signale):
+    ci = ci_signale
+    ich = os.getpid()
+    # Teil 1 (PID 501) ist abgeholt, seine Nummer gehoert jetzt einem fremden Prozess unter anderem Eltern in einer
+    # fremden Gruppe 501. Teil 2 (PID 502) laeuft, mit einem Kind in eigener Gruppe 502 und einem Enkel mit Sitzung.
+    tabelle = [(501, 77, 501, 10), (777, 501, 501, 10), (502, ich, 502, 10), (503, 502, 502, 10),
+               (504, 503, 504, 10), (9000, 1, 9000, 10)]
+    lauf, gruppen = ci.lauf_belegen(tabelle, {501, 502})
+    assert gruppen == {502} and lauf == {502, 503, 504}
+
+
+def test_ohne_waitid_raeumt_es_ueber_ps_auf(ci_signale, monkeypatch):
+    ci = ci_signale
+    monkeypatch.delattr(ci.os, "waitid", raising=False)        # Python von Apple unter /usr/bin hat kein waitid
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    import io
+    out = io.StringIO()
+    ci.reste_beenden([p], out, "Test")
+    assert p.poll() is not None and "Test: 1 Prozesse" in out.getvalue()
