@@ -167,7 +167,8 @@ def _attrappe_git(welt, tmp_path, muster):
     _datei(tmp_path / "bin/git", f'#!/bin/bash\n[[ "$*" == {muster} ]] && exit 1\nexec {echt} "$@"\n')
 
 
-@pytest.mark.parametrize("muster", ['"fetch "*', '"diff --name-only "*', '"rev-parse --verify "*'])
+@pytest.mark.parametrize("muster", ['"fetch "*', '"diff --name-only "*', '"rev-parse --verify "*', '"status "*',
+                                    '"branch --show-current"', '"rev-parse --verify -q origin/dev"', '"merge-base "*', '"diff --quiet "*'])
 def test_git_lesefehler_haelt_vor_dem_ersten_push_an(welt, tmp_path, muster):
     """32500 M2: the local refs may look right although the server could not be read."""
     sha = welt.zweig()
@@ -175,6 +176,16 @@ def test_git_lesefehler_haelt_vor_dem_ersten_push_an(welt, tmp_path, muster):
     rc, _, live = welt.lauf(sha)
     (tmp_path / "bin/git").unlink()
     assert rc == 1 and live == [] and _main(welt) == "alt" and _git(welt.fern, "show", "dev:app.txt") == "alt"
+
+
+def test_schmutziger_checkout_bei_unlesbarem_status(welt, tmp_path):
+    """32535: a failed `git status` prints nothing, which must not read as clean."""
+    sha = welt.zweig()
+    (welt.w / "rest.txt").write_text("x")
+    _attrappe_git(welt, tmp_path, '"status "*')
+    rc, aus, live = welt.lauf(sha)
+    (tmp_path / "bin/git").unlink()
+    assert rc == 1 and "nicht lesbar" in aus and live == [] and _main(welt) == "alt"
 
 
 def test_uhr_des_ziels_unlesbar(welt):
@@ -235,7 +246,7 @@ def hub(tmp_path):
     (tmp_path / "an-auth-api").touch()
     _datei(b / "id", "#!/bin/bash\necho 0\n"); _datei(b / "sleep", "#!/bin/bash\n")
     _datei(b / "curl", f'#!/bin/bash\n[ -f {tmp_path}/an-auth-api ] || {{ echo 000; exit 7; }}\n'
-           f'[ -n "${{KRANK_MIT_SOCKET:-}}" ] && [ -f {u}/auth-api.socket ] && {{ echo 503; exit; }}\necho "${{STATUS:-200}}"\n')
+           f'[ -n "${{KRANK_MIT_SOCKET:-}}" ] && [ -f {u}/auth-api.socket ] && {{ echo 503; exit; }}\necho "${{STATUS:-200}}"; exit "${{CURL_RC:-0}}"\n')
     _datei(b / "systemctl", f'#!/bin/bash\necho "$*" >> {tmp_path}/log\n[ "${{SCHEITERT:-}}" = "$*" ] && exit 1\nt=$1; shift\n'
            f'for e in "$@"; do case "$e" in -*) continue ;; esac; case "$t" in start) touch {tmp_path}/an-$e ;; stop) rm -f {tmp_path}/an-$e ;;\n'
            f'  is-active) [ -f {tmp_path}/an-$e ] && echo active || echo inactive ;; esac; done; exit 0\n')
@@ -248,7 +259,8 @@ def hub(tmp_path):
     def alt():
         return not (u / "auth-api.socket").exists() and not (u / "auth-api.service.d/zzz-socket-6834.conf").exists() \
             and (tmp_path / "an-auth-api").exists() and not (tmp_path / "an-auth-api.socket").exists()
-    return type("H", (), {"lauf": staticmethod(lauf), "alt": staticmethod(alt), "u": u})
+    return type("H", (), {"lauf": staticmethod(lauf), "alt": staticmethod(alt), "u": u,
+                         "an": staticmethod(lambda n: (tmp_path / f"an-{n}").exists())})
 
 
 def test_socket_einrichten_nochmal_und_zurueck(hub):
@@ -270,6 +282,26 @@ def test_socket_zurueckstellen_bestaetigt_nur_belegtes(hub):
     assert hub.lauf()[0] == 0
     rc, aus = hub.lauf("--zurueck", SCHEITERT="daemon-reload")
     assert rc == 5 and "sofort von Hand" in aus
+
+
+@pytest.mark.parametrize("datei", ["auth-api.socket", "auth-api.service.d/zzz-socket-6834.conf"])
+def test_socket_rueckweg_fasst_veraendertes_nicht_an(hub, datei):
+    """32535: somebody changed the file after the setup; the explicit way back must not throw that away."""
+    assert hub.lauf()[0] == 0
+    (hub.u / datei).write_text((hub.u / datei).read_text() + "# von Hand\n")
+    vorher = {d: (hub.u / d).read_text() for d in ("auth-api.socket", "auth-api.service.d/zzz-socket-6834.conf")}
+    for a in (("--zurueck",), ()):
+        rc, aus = hub.lauf(*a)
+        assert rc == 2 and "nichts geaendert" in aus, aus
+    assert all((hub.u / d).read_text() == t for d, t in vorher.items())
+    assert hub.an("auth-api") and hub.an("auth-api.socket")
+
+
+def test_socket_halbe_antwort_ist_nicht_gesund(hub):
+    """32535: status 200, but curl ends with 18 (transfer cut off)."""
+    assert hub.lauf(CURL_RC="18")[0] == 2 and hub.alt()
+    assert hub.lauf()[0] == 0
+    assert hub.lauf("--zurueck", CURL_RC="18")[0] == 5
 
 
 def test_socket_fremdes_und_kranker_dienst_bleiben_unberuehrt(hub):

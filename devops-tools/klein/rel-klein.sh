@@ -32,11 +32,14 @@ suite_gruen(){ # genau eine Abschlusszeile, sie meldet 0, danach nur noch Beglei
 }
 suite_gruen || nein "Suite nicht gruen, oder das Log ist nicht der eindeutige Abschluss eines ganzen Laufs" 9
 git fetch -q origin || nein "git fetch scheitert: Stand des Servers unbekannt"
-ALT=$(git rev-parse --verify -q origin/main) || nein "origin/main unbekannt"
+# Jede Abfrage einzeln: Eine gescheiterte gibt nichts aus, und nichts sieht hier aus wie "sauber" oder "gleich"
+ALT=$(git rev-parse --verify -q origin/main) && KOPF=$(git rev-parse --verify -q HEAD) \
+  && DEV=$(git rev-parse --verify -q origin/dev) && FERN=$(git rev-parse --verify -q "origin/$ZWEIG") \
+  && HIER=$(git branch --show-current) && SCHMUTZ=$(git status --porcelain) \
+  || nein "Stand des Ordners nicht lesbar (git), oder origin/main, origin/dev bzw. origin/$ZWEIG fehlt"
 # dev darf main um Commits voraus sein, die zusammen nichts aendern (Rest eines abgebrochenen Laufs), nie um Inhalt
-[ "$(git branch --show-current)" = dev ] && [ -z "$(git status --porcelain)" ] \
-  && [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/dev)" ] && git merge-base --is-ancestor "$ALT" HEAD \
-  && git diff --quiet "$ALT" HEAD && [ "$(git rev-parse "origin/$ZWEIG")" = "$NEU" ] \
+[ "$HIER" = dev ] && [ -z "$SCHMUTZ" ] && [ "$KOPF" = "$DEV" ] && git merge-base --is-ancestor "$ALT" HEAD \
+  && git diff --quiet "$ALT" HEAD && [ "$FERN" = "$NEU" ] \
   || nein "Ausgangsstand passt nicht (dev sauber und gleich main? Zweig gepusht?)"
 for p in ${MIGRATION:-alembic migrations}; do
   geaendert=$(git diff --name-only "$ALT...$NEU" -- "$p") || nein "Vergleich mit main scheitert: Migration nicht ausgeschlossen"
