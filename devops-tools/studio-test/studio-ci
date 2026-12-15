@@ -6,7 +6,7 @@ Aufruf nur über den Zwangsbefehl in authorized_keys:
 
 Das Gate erlaubt genau zwei Dinge:
   1. rsync als Empfänger in ~/ci/ws/<arbeitsbereich>/ (keine Pfadoptionen, kein Senden)
-  2. studio-ci <run|status|log|ping> mit geprüften Argumenten
+  2. studio-ci <run|kurz|status|log|ping> mit geprüften Argumenten
 
 Grenze: Tests führen beliebigen Code des Repos aus, also auch Code als agentos-ci. Das Gate
 verhindert Shell, Portweiterleitung und Pfade außerhalb von ~/ci. Die Trennung zu allem anderen auf
@@ -56,6 +56,8 @@ MAX_SLOTS = int(os.environ.get("STUDIO_CI_SLOTS", "3"))
 NICE = int(os.environ.get("STUDIO_CI_NICE", "10"))
 MAX_TIMEOUT = 30 * 60
 MAX_TAKT_TIMEOUT = 45 * 60
+KURZ_TIMEOUT = 300
+KURZ_TEILE = 4
 # #6518: Vorrang der Takt-Suite. Jeder Benutzer hat eigene Plaetze (~/ci/slots), die Takt-Suite (eigener Benutzer)
 # und die Entwicklungslaeufe wissen sonst nichts voneinander. Waehrend eines Laufs mit Rolle `takt` (Datei ~/ci/rolle,
 # nur der Benutzer selbst schreibt sein Heim) haelt der Lauf eine geteilte Sperre auf VORRANG_DATEI. Ein neuer
@@ -148,8 +150,12 @@ def ungesund():
     return None
 
 
-def mit_vorrang(cmd):
+def mit_vorrang(cmd, kurz=False):
     """#4758 b: Läufe mit Utility-QoS und nice starten, Jaschas Arbeit geht vor."""
+    if kurz:
+        # Auch Vorbereitung, Paketinstallation und Kinder erben die Hintergrundpriorität.
+        vorne = [TASKPOLICY, "-b"] if sys.platform == "darwin" else []
+        return vorne + ["/usr/bin/nice", "-n", "19"] + cmd
     vorne = [TASKPOLICY] + TASKPOLICY_ARGS if os.path.exists(TASKPOLICY) else []
     return vorne + ["/usr/bin/nice", "-n", str(NICE)] + cmd
 
@@ -867,38 +873,40 @@ def takt_laeuft() -> bool:
         fh.close()
 
 
-def take_slot(out, wait_max, takt_beachten=False):
+def take_slot(out, wait_max, takt_beachten=False, kurz=False):
     """Freien Platz nehmen. Mit takt_beachten (Entwicklungslauf) endet das Warten mit rc 75, sobald eine Takt-Suite
     laeuft, auch wenn sie erst waehrend des Wartens beginnt (#6518)."""
-    t0 = time.time()
+    plaetze = ("kurz",) if kurz else range(1, MAX_SLOTS + 1)
+    belegt = "Kurzplatz belegt" if kurz else f"alle {MAX_SLOTS} Plätze belegt"
+    t0 = time.monotonic()
     announced = False
     while True:
         if takt_beachten and takt_laeuft():
             log(out, TAKT_GRUND)
             sys.exit(RC_VORRANG)
-        for i in range(1, MAX_SLOTS + 1):
-            fh = open(SLOTS / f"{i}.lock", "w")
+        for i in plaetze:
+            fh = os.fdopen(os.open(SLOTS / f"{i}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+")
             try:
                 fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 if takt_beachten and takt_laeuft():   # Suite kam zwischen Pruefung und Platz
                     fh.close()
                     log(out, TAKT_GRUND)
                     sys.exit(RC_VORRANG)
-                return fh, i, time.time() - t0
+                return fh, i, time.monotonic() - t0
             except BlockingIOError:
                 fh.close()
-        if time.time() - t0 > wait_max:
-            log(out, f"alle {MAX_SLOTS} Plätze belegt seit {wait_max} s")
+        if time.monotonic() - t0 >= wait_max:
+            log(out, f"{belegt} seit {wait_max} s")
             sys.exit(75)  # EX_TEMPFAIL: der Client fällt auf arkserver zurück
         if not announced:
-            log(out, f"alle {MAX_SLOTS} Plätze belegt, warte …")
+            log(out, f"{belegt}, warte …")
             announced = True
         time.sleep(2)
 
 
 # --------------------------------------------------------------------------- Befehle
 
-def cmd_run(args, from_gate):
+def cmd_run(args, from_gate, kurz=False):
     """run <arbeitsbereich> <unterordner|.> <setup> <timeout> <wartezeit> <detach 0|1> [teile=N] -- <befehl…>"""
     if "--" not in args:
         die("run: -- fehlt")
@@ -915,7 +923,15 @@ def cmd_run(args, from_gate):
     ws, sub, setup, timeout, wait_max, detach = head
     if not NAME_RE.match(ws) or not REL_RE.match(sub) or setup not in ("python", "node", "none"):
         die("run: ungültige Angabe")
-    timeout = min(int(timeout), MAX_TAKT_TIMEOUT if rolle() == "takt" else MAX_TIMEOUT)
+    if kurz:
+        if rolle() == "takt" or os.environ.get("STUDIO_CI_KURZ") != "1":
+            die("Kurzplatz nicht aktiv, bitte mit --normal starten", RC_VORRANG)
+        teile = min(teile, KURZ_TEILE)
+        timeout = min(int(timeout), KURZ_TIMEOUT)
+        if timeout <= 0:
+            die("kurz: Zeitlimit muss positiv sein")
+    else:
+        timeout = min(int(timeout), MAX_TAKT_TIMEOUT if rolle() == "takt" else MAX_TIMEOUT)
     wait_max = min(int(wait_max), 1800)
     ensure_dirs()
     root = WS / ws
@@ -924,11 +940,13 @@ def cmd_run(args, from_gate):
     workdir = (root / sub).resolve()
     if not str(workdir).startswith(str(root.resolve())) or not workdir.is_dir():
         die(f"run: Ordner {sub} fehlt im Arbeitsbereich")
-    if rolle() != "takt" and takt_laeuft():
+    if not kurz and rolle() != "takt" and takt_laeuft():
         die(TAKT_GRUND, RC_VORRANG)                     # vor Lauf-ID und Fork: auch --detach bekommt rc 75 (#6518)
     run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     meta = {"id": run_id, "ws": ws, "sub": sub, "cmd": command, "teile": teile, "start": time.time(),
             "status": "läuft"}
+    if kurz:
+        meta.update(kurz=True, timeout=timeout)
     (RUNS / f"{run_id}.json").write_text(json.dumps(meta))
     if detach == "1":
         pid = os.fork()
@@ -988,7 +1006,7 @@ def split_files(root: Path, workdir: Path, teile: int, out):
     return [files[k::teile] for k in range(teile) if files[k::teile]]
 
 
-def run_parts(run_id, workdir, command, env, run_tmp, parts, timeout, out):
+def run_parts(run_id, workdir, command, env, run_tmp, parts, timeout, out, *, gemeinsam=False):
     """Startet je Teil einen Prozess mit eigenem TMPDIR und Log. rc 0 nur, wenn alle Teile 0 liefern."""
     t0 = time.time()
     procs = []
@@ -996,11 +1014,13 @@ def run_parts(run_id, workdir, command, env, run_tmp, parts, timeout, out):
         tdir = run_tmp / f"teil{k}"
         tdir.mkdir(mode=0o700)
         logf = open(RUNS / f"{run_id}.teil{k}.log", "wb")
-        p = subprocess.Popen(mit_vorrang(command + files), cwd=workdir,
+        p = subprocess.Popen(command + files if gemeinsam else mit_vorrang(command + files), cwd=workdir,
                              env={**env, "TMPDIR": str(tdir), "STUDIO_TEIL": str(k)}, stdout=logf,
-                             stderr=subprocess.STDOUT, start_new_session=True)
+                             stderr=subprocess.STDOUT, start_new_session=not gemeinsam)
         procs.append((k, p, logf, len(files)))
     log(out, f"{len(parts)} Teile gestartet ({sum(n for *_, n in procs)} Dateien)")
+    if gemeinsam:  # Zeit und Speicher überwacht der äußere Prozess über die ganze Gruppe.
+        return _teile_abwarten(run_id, procs, t0, None, out, None)
     waechter = SpeicherWaechter([p.pid for _k, p, _logf, _n in procs], speicher_grenze_gb(), out).start()
     try:
         return _teile_abwarten(run_id, procs, t0, timeout, out, waechter)
@@ -1010,7 +1030,7 @@ def run_parts(run_id, workdir, command, env, run_tmp, parts, timeout, out):
 
 def _teile_abwarten(run_id, procs, t0, timeout, out, waechter):
     """Wartet auf alle Teile; Zeitlimit wie bisher, rc 123, wenn der Speicherwächter abgebrochen hat."""
-    deadline = t0 + timeout
+    deadline = t0 + timeout if timeout is not None else None
     rcs = {}
     while len(rcs) < len(procs):
         for k, p, logf, n in procs:
@@ -1024,7 +1044,7 @@ def _teile_abwarten(run_id, procs, t0, timeout, out, waechter):
             for x in wichtig + text[-1:]:
                 out.write(f"  [{k}] {x}\n")
             out.flush()
-        if len(rcs) < len(procs) and time.time() > deadline:
+        if deadline is not None and len(rcs) < len(procs) and time.time() > deadline:
             for k, p, logf, n in procs:
                 if k not in rcs:
                     for sig in (signal.SIGTERM, signal.SIGKILL):
@@ -1041,17 +1061,86 @@ def _teile_abwarten(run_id, procs, t0, timeout, out, waechter):
             log(out, f"Zeitlimit {timeout} s überschritten, abgebrochen")
             return 124
         time.sleep(0.5)
-    if waechter.ausgeloest:
+    if waechter is not None and waechter.ausgeloest:
         return RC_SPEICHER
     bad = [rc for rc in rcs.values() if rc != 0]
     return bad[0] if bad else 0
 
 
+def vorbereiten(root, workdir, setup, run_tmp, out):
+    env = {"HOME": str(HOME), "LANG": "en_US.UTF-8", "CI": "1", "STUDIO_CI": "1",
+           "TMPDIR": str(run_tmp), "PATH": BREW_PATH}
+    run_tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if setup == "python":
+        extra = repo_conf(root).get("TEST_PIP", "").split()
+        bad = [x for x in extra if not PIP_SPEC_RE.match(x)]
+        if bad:
+            log(out, f"TEST_PIP: ungültige Angabe {bad[0]!r} (nur Paket[extra]==Version)")
+            raise SystemExit(2)
+        env.update(prepare_python(workdir, ["requirements.lock", "requirements.txt", "requirements-dev.txt",
+                                            "requirements-test.txt"], out, extra, root=root))
+    elif setup == "node":
+        env.update(prepare_node(workdir, out))
+    build_git_index(root, out)
+    raise_nofile(out)
+    # Eigenes Home je Lauf: Das echte Home gehört root, und Tests sollen ohnehin kein fremdes
+    # Home verändern (cloud-api schreibt nach ~/.cloud-api-bots). Abhängigkeiten sind schon bereit.
+    (run_tmp / "home").mkdir(mode=0o700)
+    env["HOME"] = str(run_tmp / "home")
+    return env
+
+
+def kurz_rechnen(run_id, root, workdir, setup, teile, *command):
+    """Privater Kindprozess, kein Gate-Befehl. Die feste Gruppe behält ihre Priorität auch bei der Aufteilung."""
+    root, workdir = Path(root), Path(workdir)
+    run_tmp = CI / "tmp" / run_id
+    env = vorbereiten(root, workdir, setup, run_tmp, sys.stdout)
+    if int(teile) == 1:
+        os.execvpe(command[0], command, env)
+    parts = split_files(root, workdir, int(teile), sys.stdout)
+    return run_parts(run_id, workdir, list(command), env, run_tmp, parts, None, sys.stdout, gemeinsam=True)
+
+
+def kurz_beenden(p, out):
+    """Nur vor dem Abholen des eigenen Gruppenführers. Auch Kinder mit eigener Sitzung berücksichtigen."""
+    try:
+        # Frische Abstammung statt gespeicherter PIDs oder Gruppen aus früheren Messungen.
+        tabelle = ps_tabelle()
+        kinder = {}
+        for pid, ppid, _pgid, _rss in tabelle:
+            kinder.setdefault(ppid, []).append(pid)
+        offen = [p.pid]
+        gesehen = {p.pid, os.getpid()}
+        for pid in offen:
+            for kind in kinder.get(pid, ()):
+                if kind not in gesehen:
+                    gesehen.add(kind)
+                    offen.append(kind)
+        fremde_gruppen = {pid for pid, _ppid, gruppe, _rss in tabelle if gruppe != p.pid}
+        for pid in reversed(offen[1:]):
+            if pid in fremde_gruppen:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    continue
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        log(out, f"Kurzlauf: Nachkommen nicht vollständig prüfbar ({type(e).__name__})")
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        log(out, "Kurzlauf: Gruppe bereits beendet")
+    p.wait()
+
+
 def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out, teile=1):
+    kurz = meta.get("kurz") is True
     takt = rolle() == "takt"
     vorrang_fh = vorrang_nehmen(out) if takt else None
     try:
-        slot_fh, slot, waited = take_slot(out, wait_max, takt_beachten=not takt)
+        if kurz:
+            slot_fh, slot, waited = take_slot(out, wait_max, kurz=True)
+        else:
+            slot_fh, slot, waited = take_slot(out, wait_max, takt_beachten=not takt)
     except SystemExit as e:
         # Kein Platz oder Takt-Suite: Der Lauf hat nie begonnen. Status nicht auf „läuft“ stehen lassen (#6518).
         if vorrang_fh is not None:
@@ -1065,38 +1154,31 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
     run_tmp = CI / "tmp" / run_id
     try:
         with Lock(root.parent / f"{root.name}.lock"):
-            if not takt and takt_laeuft():              # Takt begann waehrend des Wartens auf den Arbeitsbereich
+            if not kurz and not takt and takt_laeuft():              # Takt begann waehrend des Wartens auf den Arbeitsbereich
                 abgewiesen = True
                 log(out, TAKT_GRUND)
                 raise SystemExit(RC_VORRANG)
-            log(out, f"Lauf {run_id} · Platz {slot}/{MAX_SLOTS} · wartete {waited:.0f} s")
-            env = {"HOME": str(HOME), "LANG": "en_US.UTF-8", "CI": "1", "STUDIO_CI": "1",
-                   "TMPDIR": str(run_tmp), "PATH": BREW_PATH}
-            run_tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
-            if setup == "python":
-                extra = repo_conf(root).get("TEST_PIP", "").split()
-                bad = [x for x in extra if not PIP_SPEC_RE.match(x)]
-                if bad:
-                    log(out, f"TEST_PIP: ungültige Angabe {bad[0]!r} (nur Paket[extra]==Version)")
-                    raise SystemExit(2)
-                env.update(prepare_python(workdir, ["requirements.lock", "requirements.txt", "requirements-dev.txt",
-                                                    "requirements-test.txt"], out, extra, root=root))
-            elif setup == "node":
-                env.update(prepare_node(workdir, out))
-            build_git_index(root, out)
-            raise_nofile(out)
-            # Eigenes Home je Lauf: Das echte Home gehört root, und Tests sollen ohnehin kein fremdes
-            # Home verändern (cloud-api schreibt nach ~/.cloud-api-bots). Abhängigkeiten sind schon bereit.
-            (run_tmp / "home").mkdir(mode=0o700)
-            env["HOME"] = str(run_tmp / "home")
-            t0 = time.time()
-            if teile > 1:
-                parts = split_files(root, workdir, teile, out)
-                rc = run_parts(run_id, workdir, command, env, run_tmp, parts, timeout, out)
-                log(out, f"Ende rc={rc} nach {time.time() - t0:.1f} s")
-                return rc
-            p = subprocess.Popen(mit_vorrang(command), cwd=workdir, env=env,
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+            platz = "Kurzplatz" if kurz else f"Platz {slot}/{MAX_SLOTS}"
+            log(out, f"Lauf {run_id} · {platz} · wartete {waited:.0f} s")
+            t0 = time.monotonic()
+            if kurz:
+                # Eine eigene Prozessgruppe für die ganze Arbeit, einschließlich Einrichtung und aller Teile.
+                cmd = mit_vorrang([sys.executable, "-I", "-u", str(Path(__file__).resolve()), "_kurz",
+                                   run_id, str(root), str(workdir), setup, str(teile), *command], kurz=True)
+                env = {"HOME": str(HOME), "PATH": BREW_PATH, "LANG": "en_US.UTF-8"}
+                if "STUDIO_CI_PYTHON" in os.environ:
+                    env["STUDIO_CI_PYTHON"] = os.environ["STUDIO_CI_PYTHON"]
+            else:
+                env = vorbereiten(root, workdir, setup, run_tmp, out)
+                t0 = time.monotonic()
+                if teile > 1:
+                    parts = split_files(root, workdir, teile, out)
+                    rc = run_parts(run_id, workdir, command, env, run_tmp, parts, timeout, out)
+                    log(out, f"Ende rc={rc} nach {time.monotonic() - t0:.1f} s")
+                    return rc
+                cmd = mit_vorrang(command)
+            p = subprocess.Popen(cmd, cwd=workdir, env=env, stdin=subprocess.DEVNULL if kurz else None,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
             def pump():
                 for line in iter(p.stdout.readline, b""):
                     out.write(line.decode("utf-8", "replace"))
@@ -1105,17 +1187,22 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
             reader.start()
             waechter = SpeicherWaechter([p.pid], speicher_grenze_gb(), out).start()
             try:
-                rc = p.wait(timeout=timeout)
+                rest = max(0, timeout - (time.monotonic() - t0)) if kurz else timeout
+                rc = p.wait(timeout=rest)
             except subprocess.TimeoutExpired:
-                for sig in (signal.SIGTERM, signal.SIGKILL):
-                    try:
-                        os.killpg(p.pid, sig)
-                        p.wait(timeout=5)
-                        break
-                    except ProcessLookupError:
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
+                if kurz:
+                    kurz_beenden(p, out)
+                    log(out, "Kurzlauf zu lang, bitte mit --normal starten")
+                else:
+                    for sig in (signal.SIGTERM, signal.SIGKILL):
+                        try:
+                            os.killpg(p.pid, sig)
+                            p.wait(timeout=5)
+                            break
+                        except ProcessLookupError:
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
                 log(out, f"Zeitlimit {timeout} s überschritten, abgebrochen")
                 rc = 124
             finally:
@@ -1123,7 +1210,7 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
             if waechter.ausgeloest:
                 rc = RC_SPEICHER
             reader.join(timeout=5)
-            log(out, f"Ende rc={rc} nach {time.time() - t0:.1f} s")
+            log(out, f"Ende rc={rc} nach {time.monotonic() - t0:.1f} s")
     except SystemExit as e:
         rc = e.code if isinstance(e.code, int) else 1
     finally:
@@ -1483,13 +1570,16 @@ def cmd_aufraeumen(_args):
 def main(argv, from_gate=False):
     # Das Gate zuerst: ensure_dirs() legt Ordner an und hinge selbst, wenn das Volume hängt. gate() prüft vorher
     # (Cloud-Security M2, #4758); gate_rsync und main(…, from_gate=True) rufen ensure_dirs() danach.
+    if argv and argv[0] == "_kurz" and not from_gate:
+        return kurz_rechnen(*argv[1:])
     if argv and argv[0] == "gate" and not from_gate:
         return gate()
     ensure_dirs()
     if not argv:
-        die("Befehl fehlt: run|status|log|ping|aufraeumen")
+        die("Befehl fehlt: run|kurz|status|log|ping|aufraeumen")
     cmd, args = argv[0], argv[1:]
-    table = {"run": lambda a: cmd_run(a, from_gate), "status": cmd_status, "log": cmd_log,
+    table = {"kurz": lambda a: cmd_run(a, from_gate, kurz=True),
+             "run": lambda a: cmd_run(a, from_gate), "status": cmd_status, "log": cmd_log,
              "ping": cmd_ping, "aufraeumen": cmd_aufraeumen}
     if cmd not in table:
         die(f"unbekannt: {cmd}")

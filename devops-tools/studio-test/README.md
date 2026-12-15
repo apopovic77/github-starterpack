@@ -34,9 +34,11 @@ studio-test status <lauf-id>          # Stand
 studio-test log <lauf-id>             # volles Log
 studio-test --local                   # gleich lokal, gedrosselt (arkserver: agent-tests.slice, 3 Plätze; mac: agentos-schwer)
 studio-test ping                      # studio erreichbar, Plätze belegt
+studio-test --kurz                    # eigener Platz für Tests bis fünf Minuten
+studio-test --normal                  # normaler Weg auch bei TEST_KURZ=1
 ```
 
-Rückgabewerte: der des Tests; 124 bei Zeitlimit; Rückfall auf arkserver bei rc 255 (keine Verbindung)
+Rückgabewerte für normale Läufe: der des Tests; 124 bei Zeitlimit; Rückfall auf arkserver bei rc 255 (keine Verbindung)
 oder 75 (alle Plätze länger als `TEST_WAIT` belegt).
 Am Kern endet ein lokaler Lauf mit rc 75, wenn dort 30 min lang alle drei Plätze belegt sind (#6589).
 
@@ -177,10 +179,35 @@ auf. Dann baut studio-ci ohne Vorgabe und schreibt einen Hinweis in die Ausgabe.
   - agentos-release lief bis 02.12.2026 16:02Z mit 16. Die Release-Suite brauchte höchstens 2,8, 3,1 und 3,1 GB (6 Teile).
   - Sicherung des alten Schlüssels: `/var/root/agentos-release-authorized_keys.vor-4720c-*`.
 
+### Kurze Tests vorziehen (#6836)
+
+`studio-test --kurz` oder `TEST_KURZ=1` in `.devops/studio-test.conf` wählt den Kurzplatz.
+Ohne Angabe bleibt der normale Weg. `--normal` überstimmt die Vorgabe. Ein ausdrücklich lokaler Lauf
+bleibt lokal. Die Kombination `--kurz --local` ist ungültig.
+
+- Auf studio gibt es für die Entwicklung einen zusätzlichen Platz (`kurz.lock`). Er bleibt auch bei
+  drei belegten Plätzen und während der Takt-Suite verfügbar. Ein zweiter Kurzlauf wartet bis
+  `TEST_WAIT`. Die Arbeitsbereiche tragen den Vorsatz `kurz-`.
+- Der Server begrenzt auf vier Teile und verteilt darauf alle ausgewählten Dateien. Eine kürzere
+  Frist bleibt erhalten. Die 300 Sekunden beginnen nach Erhalt des Platzes und der Arbeitsbereichssperre.
+  Einrichtung und alle Teile teilen sich diese Frist. Die Übertragung und das Warten kommen hinzu.
+  Auf macOS erben Einrichtung und Tests `taskpolicy -b` und nice 19. Die Speichergrenze gilt gemeinsam.
+- Ablauf beendet die Prozessgruppe und erkennbare Nachkommen mit eigener Sitzung. Der Lauf meldet 124
+  und verweist auf `--normal`. Kein automatischer Neustart am Kern. Wie bei normalen Läufen gilt das
+  für die vom Werkzeug gestarteten Prozesse. Schon abgekoppelte, verwaiste Prozesse mit eigener
+  Sitzung lassen sich über die Abstammung allein nicht sicher zuordnen.
+- Aktivierung ausschließlich im Zwangsbefehl für die Entwicklung mit `STUDIO_CI_KURZ=1`.
+  Vorgabe aus. Ein alter Empfänger kennt den Befehl `kurz` nicht und startet keinen längeren Lauf.
+  Der Benutzer der Takt-Suite darf ihn auch bei gesetztem Schalter nicht verwenden.
+- Vor der Freigabe auf studio denselben Takt mit und ohne parallele auth-api messen. Höchstens 5 %
+  zusätzliche Dauer, die ganze auth-api unter fünf Minuten ab Aufruf. Diese Messung steht noch aus.
+  Zurück mit `STUDIO_CI_KURZ=0` für neue Aufrufe, für den vollständigen Rückweg beide Programme
+  aus der Sicherung herstellen. Zuletzt geprobt im Labor mit `tests/test_kurzlauf_6836.py`.
+
 ### Vorrang der Takt-Suite (#6518, 13.12.2026)
 
 Jeder Benutzer hat eigene Plätze. Ohne Abstimmung verdrängten Entwicklungsläufe (`agentos-ci`) die Takt-Suite (`agentos-release`), Teile liefen in die Grenze von 1800 s.
-- Ein Lauf mit `STUDIO_CI_ROLLE=takt` hält eine geteilte Sperre auf `/Users/Shared/agentos-ci/takt.lock` (`STUDIO_CI_VORRANG`). Ein Entwicklungslauf prüft sie vor der Lauf-ID (auch mit `--detach`), während er auf einen Platz wartet, mit dem Platz und noch einmal nach der Sperre seines Arbeitsbereichs, vor dem Setup: Ist sie gehalten, endet er mit rc 75 und „Takt-Suite laeuft auf studio …“. Ohne `--detach` rechnet der Client ihn wie bei vollen Plätzen auf arkserver, mit `--detach` bekommt der Aufrufer rc 75 und den Grund. Ein Lauf, der so oder wegen voller Plätze nie begann, steht im Status als `abgewiesen` mit rc. Laufende Entwicklungsläufe laufen zu Ende.
+- Ein Lauf mit `STUDIO_CI_ROLLE=takt` hält eine geteilte Sperre auf `/Users/Shared/agentos-ci/takt.lock` (`STUDIO_CI_VORRANG`). Ein normaler Entwicklungslauf prüft sie vor der Lauf-ID (auch mit `--detach`), während er auf einen Platz wartet, mit dem Platz und noch einmal nach der Sperre seines Arbeitsbereichs, vor dem Setup: Ist sie gehalten, endet er mit rc 75 und „Takt-Suite laeuft auf studio …“. Ohne `--detach` rechnet der Client ihn wie bei vollen Plätzen auf arkserver, mit `--detach` bekommt der Aufrufer rc 75 und den Grund. Ein Lauf, der so oder wegen voller Plätze nie begann, steht im Status als `abgewiesen` mit rc. Laufende Entwicklungsläufe laufen zu Ende.
 - Die Rolle setzt nur der Zwangsbefehl in der root-eigenen `authorized_keys` von agentos-release: `command="STUDIO_CI_ROLLE=takt STUDIO_CI_SPEICHER_GB=8 /Users/agentos-ci/bin/studio-ci gate",…`.
 - Aufhalten kann ein Entwicklungslauf die Suite nicht: Sie nimmt die Sperre ohne zu warten und läuft notfalls ohne Vorrang weiter (Hinweis „Vorrang der Takt-Suite nicht gesetzt“).
 - **Einrichten:** `install -d -o root -g wheel -m 0755 /Users/Shared/agentos-ci` und `install -o agentos-release -g staff -m 0644 /dev/null /Users/Shared/agentos-ci/takt.lock`, dann den Zwangsbefehl von agentos-release um `STUDIO_CI_ROLLE=takt` ergänzen.

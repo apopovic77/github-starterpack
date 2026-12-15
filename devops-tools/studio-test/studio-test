@@ -7,6 +7,8 @@
     studio-test ping                  ist studio erreichbar, wie belegt
 
 Optionen:
+    --kurz          eigener Platz auf studio, höchstens 300 s und 4 Teile, kein lokaler Rückfall
+    --normal        TEST_KURZ=1 für diesen Lauf aufheben
     --detach        nicht warten, Lauf-ID ausgeben (lange Suiten, Codex)
     --local         gleich lokal, gedrosselt (Linux: agent-tests.slice, höchstens 3 Läufe zugleich;
                     macOS: agentos-schwer, taskpolicy -b)
@@ -24,6 +26,7 @@ Konfiguration je Repo in .devops/studio-test.conf (Zeilen KEY=Wert, alles option
     TEST_DIR=backend                     Unterordner, in dem getestet wird (Vorgabe: Repo-Wurzel)
     TEST_SETUP=python|node|none          Abhängigkeiten vorbereiten (Vorgabe: erkannt)
     TEST_CMD=python -m pytest -q -n 8    Befehl (Vorgabe: erkannt); Testargumente hängen dahinter
+    TEST_KURZ=1                          Kurzlauf auf studio als Vorgabe
     TEST_WAIT=600                        so lange auf einen freien Platz warten, sonst lokal
     TEST_PIP=paket==1.2 …                zusätzliche Testpakete (nur Name[extra] und Version)
     TEST_PROD_VENV=/var/www/x/venv|aus   venv der Produktion für den Abgleich (Vorgabe: erkannt)
@@ -178,6 +181,7 @@ def load_conf(root: Path, over=None):
         sys.exit("studio-test: TEST_TEILE muss 1 bis 16 sein")
     return {"sub": sub, "setup": setup, "cmd": shlex.split(cmd), "wait": int(conf.get("TEST_WAIT", "600")),
             "prod_venv": conf.get("TEST_PROD_VENV", ""), "teile": teile,
+            "kurz": conf.get("TEST_KURZ") == "1",
             "streng": conf.get("TEST_STRENG", "") == "1",
             "ohne": conf.get("TEST_OHNE", "").split() + list((over or {}).get("_ohne", [])),
             "dateien": conf.get("TEST_DATEIEN", "tests/test_*.py").split()}
@@ -358,7 +362,7 @@ def sync(root: Path, ws: str, dry, extra_src: Path = None):
 def fallback(root: Path, conf, extra, timeout, rc, grund):
     """Rückfall auf arkserver. Im strengen Modus nicht: Die lokale Umgebung ist nicht die geprüfte, der
     Aufrufer (Pipeline) bekommt rc 255 bzw. 75 und rechnet selbst mit seiner eigenen Umgebung."""
-    if conf.get("streng"):
+    if conf.get("streng") or conf.get("kurz"):
         say(f"{grund}, streng: kein Rückfall, rc={rc}")
         return rc
     say(f"{grund}, Rückfall {lokal_ort()}")
@@ -611,6 +615,8 @@ def main():
     for a in it:
         if a == "--detach":
             detach = True
+        elif a in ("--kurz", "--normal"):
+            over["TEST_KURZ"] = "1" if a == "--kurz" else "0"
         elif a == "--local":
             local = True
         elif a in ("-n", "--dry-run"):
@@ -637,9 +643,17 @@ def main():
     timeout = min(studio_timeout, 1800)  # Lokale Läufe und Rückfall behalten ihre Grenze.
     root = repo_root()
     conf = load_conf(root, over)
+    kurz = conf.get("kurz", False) and not local
+    if local and over.get("TEST_KURZ") == "1":
+        sys.exit("studio-test: --kurz braucht studio, nicht mit --local kombinieren")
+    if kurz:
+        studio_timeout = min(studio_timeout, 300)
+        conf["teile"] = min(conf["teile"], 4)
     if cmd_override:
         conf["cmd"] = shlex.split(cmd_override)
     ws = slug(f"{agent_name()}-{root.name}")
+    if kurz:
+        ws = "kurz-" + ws  # unabhängiger Abgleich auch beim normalen Lauf desselben Agenten
     if conf["teile"] > 1:
         wd = root / conf["sub"]
         pfade = [a for a in extra if not a.startswith("-") and (wd / a.split("::")[0]).exists()]
@@ -665,7 +679,7 @@ def main():
     say(f"Abgleich {dt:.1f} s → studio:{ws}"
         + (f" · Versionen wie Produktion: {conf['abgleich']}" if conf.get("abgleich") else ""))
 
-    remote = ["studio-ci", "run", ws, conf["sub"], conf["setup"], str(studio_timeout), str(conf["wait"]),
+    remote = ["studio-ci", "kurz" if kurz else "run", ws, conf["sub"], conf["setup"], str(studio_timeout), str(conf["wait"]),
               "1" if detach else "0"] + ([f"teile={conf['teile']}"] if conf["teile"] > 1 else []) + ["--"] \
         + conf["cmd"] + extra
     remote_str = " ".join(shlex.quote(x) for x in remote)
