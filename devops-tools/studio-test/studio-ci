@@ -17,6 +17,7 @@ Grenzen je Lauf: Zeit höchstens 30 Minuten, für die Takt-Suite 45 Minuten (rc 
 STUDIO_CI_SPEICHER_GB, Vorgabe 8, gekappt auf 16 (rc 123, #4720). Die Speichergrenze setzt nur die Umgebung
 des Zwangsbefehls in authorized_keys, nicht der Aufrufer.
 """
+import contextlib
 import errno
 import fcntl
 import fnmatch
@@ -26,6 +27,7 @@ import json
 import os
 import re
 import resource
+import select
 import shlex
 import shutil
 import signal
@@ -77,6 +79,13 @@ MIN_SPEICHER_GB = 0.05
 SPEICHER_INTERVALL = 2.0
 TERM_WARTEN_S = 5.0
 RC_SPEICHER = 123
+# #6795 (Cloud-release, 15.12.2026): Ohne --detach haengt ein Lauf am ssh-Kanal ohne pty. Reisst er ab (Job in GitHub
+# abgebrochen), schickt sshd kein Signal, und studio-ci merkte es erst beim naechsten Schreiben; bis dahin hielt es
+# Platz und Arbeitsbereich, danach blieben die Teile als Waisen stehen. Gemessen auf studio am 15.12. 13:12Z: binnen
+# 0,5 s nach dem Abriss ist getppid() 1 und poll() auf stdout meldet POLLHUP (Linux: POLLERR).
+RC_ABBRUCH = 143                              # Lauf abgebrochen: Signal an studio-ci oder Client weg
+ABRISS_INTERVALL = 0.5
+ABRISS_EREIGNISSE = select.POLLHUP | select.POLLERR | select.POLLNVAL
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
 RUN_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 REL_RE = re.compile(r"^(?!/)(?!.*\.\.)[A-Za-z0-9._/-]{0,200}$")
@@ -317,9 +326,29 @@ class Lock:
     FIFO; ein Link, eine FIFO oder ein Hardlink wirft. Entfernt der Aufräumer die Datei, während wir warten (#6698),
     sperrt der Wartende danach die neue: sonst kämen zwei Läufe zugleich hinein."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, kennung: str = "", beim_warten=None):
         self.path = path
         self.fd = None
+        self.kennung = kennung if RUN_RE.match(kennung or "") else ""
+        self.beim_warten = beim_warten
+
+    @staticmethod
+    def halter(fd: int) -> str:
+        """Lauf-ID, die der Halter in die Sperrdatei geschrieben hat (#6795), sonst „unbekannt“."""
+        try:
+            text = os.pread(fd, 64, 0).decode("ascii", "replace").strip()
+        except OSError:
+            return "unbekannt"
+        return text if RUN_RE.match(text) else "unbekannt"
+
+    def _sperren(self, fd: int) -> None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if self.beim_warten is not None:
+                self.beim_warten(self.halter(fd))
+        fcntl.flock(fd, fcntl.LOCK_EX)
 
     @staticmethod
     def _eigene(st) -> None:
@@ -331,7 +360,7 @@ class Lock:
             fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
             try:
                 self._eigene(os.fstat(fd))
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                self._sperren(fd)
                 offen = os.fstat(fd)
                 try:
                     pfad = os.stat(self.path, follow_symlinks=False)
@@ -341,6 +370,9 @@ class Lock:
                                                                                            offen.st_ino):
                     self._eigene(offen)
                     self.fd = fd
+                    if self.kennung:                # #6795: wer haelt, steht in der Datei
+                        os.ftruncate(fd, 0)
+                        os.pwrite(fd, self.kennung.encode(), 0)
                     return self
             except BaseException:
                 os.close(fd)
@@ -349,6 +381,8 @@ class Lock:
 
     def __exit__(self, *a):
         try:
+            if self.kennung:
+                os.ftruncate(self.fd, 0)
             fcntl.flock(self.fd, fcntl.LOCK_UN)
         finally:
             os.close(self.fd)
@@ -838,6 +872,190 @@ class SpeicherWaechter:
                     time.sleep(0.2)
 
 
+# --------------------------------------------------------------------------- Abbruch (#6795)
+
+class Abbruch(SystemExit):
+    """Ein Signal an studio-ci oder der Abriss der Verbindung beendet den Lauf. Als SystemExit laeuft er durch alle
+    finally-Zweige: Teile beenden, Platz, Arbeitsbereich, tmp und Meta freigeben."""
+
+
+_ABBRUCH = {"geworfen": False, "grund": "", "aufschub": 0, "vorgemerkt": False}
+_ABRISS = threading.Event()
+
+
+def _abbruch_signal(signum, _frame):
+    if _ABBRUCH["geworfen"]:                    # schon im Abbruch: das Aufraeumen nicht unterbrechen
+        return
+    _ABBRUCH["grund"] = _ABBRUCH["grund"] or signal.Signals(signum).name
+    if _ABBRUCH["aufschub"]:                    # mitten im Start eines Kindes: erst nach der Uebergabe werfen
+        _ABBRUCH["vorgemerkt"] = True
+        return
+    _ABBRUCH["geworfen"] = True
+    raise Abbruch(RC_ABBRUCH)
+
+
+@contextlib.contextmanager
+def abbruch_aufgeschoben():
+    """Ein Abbruch, der waehrend des Blocks kommt (Start eines Kindes und seine Uebergabe an die Liste), wird erst am
+    Ende geworfen, damit kein gestartetes Kind ausserhalb der Liste bleibt (Cloud-worker2 M1 zu #6795). Wirft der
+    Block selbst, laeuft dessen Ausnahme weiter; die finally-Zweige raeumen dann ebenso auf."""
+    _ABBRUCH["aufschub"] += 1
+    try:
+        yield
+    finally:
+        _ABBRUCH["aufschub"] -= 1
+    if not _ABBRUCH["aufschub"] and _ABBRUCH["vorgemerkt"] and not _ABBRUCH["geworfen"]:
+        _ABBRUCH["vorgemerkt"] = False
+        _ABBRUCH["geworfen"] = True
+        raise Abbruch(RC_ABBRUCH)
+
+
+def abbruch_vorbereiten():
+    """SIGTERM, SIGHUP und SIGINT beenden einen Lauf ueber Abbruch (nur im Hauptfaden, vor execute)."""
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, _abbruch_signal)
+
+
+def client_weg(out=None):
+    """Der Client eines Laufs ohne --detach ist weg. stdout und stderr gehen ab jetzt nach /dev/null (das Lauf-Log
+    schreibt weiter), dann beendet ein SIGTERM den Lauf ueber Abbruch. Mehrfacher Aufruf schadet nicht."""
+    if _ABRISS.is_set():
+        return
+    _ABRISS.set()
+    _ABBRUCH["grund"] = _ABBRUCH["grund"] or "client_weg"
+    leer = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(leer, 1)
+        os.dup2(leer, 2)
+    finally:
+        os.close(leer)
+    if out is not None:
+        log(out, "Verbindung zum Client weg, Lauf wird beendet (#6795)")
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+class AbrissWaechter:
+    """Bemerkt binnen ABRISS_INTERVALL, dass der Client weg ist: poll() auf stdout meldet POLLHUP, POLLERR oder
+    POLLNVAL, oder der Elternprozess ist 1 geworden (war er es schon vorher, zaehlt nur poll). Dann `beim_abriss`."""
+
+    def __init__(self, beim_abriss, fd: int = 1, intervall: float = ABRISS_INTERVALL):
+        self.fd = fd
+        self.intervall = intervall
+        self.beim_abriss = beim_abriss
+        self.ppid0 = os.getppid()
+        self._poll = select.poll()
+        self._poll.register(fd, ABRISS_EREIGNISSE)
+        self._halt = threading.Event()
+        self._faden = threading.Thread(target=self._laufen, daemon=True)
+        self.abgerissen = False
+
+    def pruefen(self) -> bool:
+        if self.ppid0 != 1 and os.getppid() == 1:
+            return True
+        return any(ev & ABRISS_EREIGNISSE for _fd, ev in self._poll.poll(0))
+
+    def start(self):
+        self._faden.start()
+        return self
+
+    def stop(self):
+        self._halt.set()
+
+    def _laufen(self):
+        while not self._halt.wait(self.intervall):
+            if self.pruefen():
+                self.abgerissen = True
+                self.beim_abriss()
+                return
+
+
+def _kind_beendet(pid: int) -> bool:
+    """Ist das eigene Kind beendet? Holt es nicht ab (WNOWAIT): Bis zum Abholen bleibt seine PID und damit seine
+    Prozessgruppe reserviert. Ohne os.waitid (Python von Apple unter /usr/bin, 3.9) fragt es ps nach dem Zustand:
+    nicht mehr da oder Zombie heisst beendet."""
+    if hasattr(os, "waitid"):
+        try:
+            return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        except ChildProcessError:
+            return True
+    try:
+        zustand = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(int(pid))], capture_output=True, text=True,
+                                 timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return False                                # unbekannt: weiter warten, KILL folgt ohnehin
+    return not zustand or zustand.startswith("Z")
+
+
+def lauf_belegen(tabelle, wurzeln: set) -> tuple:
+    """(Prozesse, Gruppen) eines Laufs aus einer ps-Tabelle, nur ueber noch nicht abgeholte eigene Kinder belegt
+    (Cloud-worker2 M2 zu #6795): Wurzel ist nur, wer in der Tabelle steht und uns als Elternprozess hat; ihre PID ist
+    bis zum Abholen reserviert, also auch ihre Gruppe (start_new_session: pgid == pid). Dazu jeder Prozess dieser
+    Gruppen und jeder Nachkomme per ppid. Abgeholte Wurzeln und frueher gesehene fremde Gruppen zaehlen nicht: Ihre
+    Nummern koennen neu vergeben sein. Grenze: Ein Enkel mit eigener Sitzung, dessen Eltern schon fort sind, haengt an
+    launchd und ist so nicht mehr belegbar."""
+    ich = os.getpid()
+    eltern = {pid: ppid for pid, ppid, _pgid, _rss in tabelle}
+    belegt = {w for w in wurzeln if eltern.get(w) == ich}
+    kinder = {}
+    for pid, ppid, _pgid, _rss in tabelle:
+        kinder.setdefault(ppid, []).append(pid)
+    lauf = set(belegt) | {pid for pid, _ppid, pgid, _rss in tabelle if pgid in belegt}
+    offen = list(lauf)
+    while offen:
+        for kind in kinder.get(offen.pop(), ()):
+            if kind not in lauf:
+                lauf.add(kind)
+                offen.append(kind)
+    lauf -= {ich, 0, 1}
+    return lauf, set(belegt)
+
+
+def reste_beenden(procs, out, grund: str, ps=None, *, sofort=False, gemeinsam=False) -> None:
+    """Beendet alles, was zum Lauf gehoert und noch laeuft: Gruppen und Nachkommen der noch nicht abgeholten Kinder,
+    vor jedem Signal neu belegt (TERM, bis TERM_WARTEN_S warten, KILL), danach werden die Kinder abgeholt.
+    An der harten Kurzfrist entfällt TERM. Die inneren Teile eines Kurzlaufes haben keine eigene Gruppe:
+    bei einem Startfehler nur sie und ihre Nachkommen beenden, nie den gemeinsamen Gruppenführer."""
+    ps = ps or ps_tabelle
+    wurzeln = {p.pid for p in procs if p.returncode is None}
+    if not wurzeln:  # Schon der erste Start kann scheitern, dann gibt es nichts zuzuordnen.
+        return
+    gemeldet = False
+    signale = (signal.SIGKILL,) if sofort else (signal.SIGTERM, signal.SIGKILL)
+    for sig in signale:
+        try:
+            lauf, gruppen = lauf_belegen(ps(), wurzeln)
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            log(out, f"Aufraeumen: ps nicht lesbar ({e}), nur eigene Teile prüfbar")
+            lauf = gruppen = {w for w in wurzeln if not _kind_beendet(w)}
+        if gemeinsam:
+            gruppen = set()
+        if not (lauf or gruppen):
+            break
+        if not gemeldet:
+            log(out, f"{grund}: {len(lauf | gruppen)} Prozesse des Laufs werden beendet")
+            gemeldet = True
+        for gruppe in gruppen:
+            try:
+                os.killpg(gruppe, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        for pid in lauf - gruppen:
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        if sig == signal.SIGTERM:
+            ende = time.time() + TERM_WARTEN_S
+            while time.time() < ende and not (all(_kind_beendet(w) for w in wurzeln)
+                                              and not any(_lebt(x) for x in lauf - wurzeln)):
+                time.sleep(0.2)
+    for p in procs:
+        try:
+            p.wait(timeout=TERM_WARTEN_S)
+        except subprocess.TimeoutExpired:
+            log(out, f"Prozess {p.pid} endet nicht")
+
+
 # --------------------------------------------------------------------------- Slots
 
 def rolle() -> str:
@@ -1016,6 +1234,7 @@ def cmd_run(args, from_gate, kurz=False):
     if kurz:
         meta.update(kurz=True, timeout=timeout)
     (RUNS / f"{run_id}.json").write_text(json.dumps(meta))
+    waechter = None
     if detach == "1":
         pid = os.fork()
         if pid:
@@ -1030,23 +1249,41 @@ def cmd_run(args, from_gate, kurz=False):
         out = sys.stdout
     else:
         out = Tee(sys.stdout, open(RUNS / f"{run_id}.log", "w", buffering=1))
-    rc = execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out, teile)
+        out.beim_fehler = lambda: client_weg(out)
+        waechter = AbrissWaechter(lambda: client_weg(out)).start()      # #6795, nur ohne --detach
+    abbruch_vorbereiten()
+    try:
+        rc = execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out, teile)
+    finally:
+        if waechter is not None:
+            waechter.stop()
     if detach == "1":
         os._exit(rc)
     return rc
 
 
 class Tee:
+    """Schreibt in stdout und das Lauf-Log. Ein Schreibfehler auf stdout (BrokenPipe: Client weg, #6795) ruft
+    `beim_fehler`; das Log schreibt weiter."""
+
     def __init__(self, *s):
         self.s = s
+        self.beim_fehler = None
+
+    def _je(self, wie):
+        for i, x in enumerate(self.s):
+            try:
+                wie(x)
+            except OSError:
+                if i != 0 or self.beim_fehler is None:
+                    raise
+                self.beim_fehler()
 
     def write(self, d):
-        for x in self.s:
-            x.write(d)
+        self._je(lambda x: x.write(d))
 
     def flush(self):
-        for x in self.s:
-            x.flush()
+        self._je(lambda x: x.flush())
 
     def fileno(self):
         return self.s[0].fileno()
@@ -1075,25 +1312,40 @@ def split_files(root: Path, workdir: Path, teile: int, out):
 
 
 def run_parts(run_id, workdir, command, env, run_tmp, parts, timeout, out, *, gemeinsam=False):
-    """Startet je Teil einen Prozess mit eigenem TMPDIR und Log. rc 0 nur, wenn alle Teile 0 liefern."""
+    """Startet je Teil einen Prozess mit eigenem TMPDIR und Log. rc 0 nur, wenn alle Teile 0 liefern.
+    #6795: Das Aufraeumen ist ab dem ersten Start gesichert; jedes Kind kommt im selben aufgeschobenen Block in die
+    Liste, in dem es entsteht (Cloud-worker2 M1)."""
     t0 = time.time()
     procs = []
-    for k, files in enumerate(parts, 1):
-        tdir = run_tmp / f"teil{k}"
-        tdir.mkdir(mode=0o700)
-        logf = open(RUNS / f"{run_id}.teil{k}.log", "wb")
-        p = subprocess.Popen(command + files if gemeinsam else mit_vorrang(command + files), cwd=workdir,
-                             env={**env, "TMPDIR": str(tdir), "STUDIO_TEIL": str(k)}, stdout=logf,
-                             stderr=subprocess.STDOUT, start_new_session=not gemeinsam)
-        procs.append((k, p, logf, len(files)))
-    log(out, f"{len(parts)} Teile gestartet ({sum(n for *_, n in procs)} Dateien)")
-    if gemeinsam:  # Zeit und Speicher überwacht der äußere Prozess über die ganze Gruppe.
-        return _teile_abwarten(run_id, procs, t0, None, out, None)
-    waechter = SpeicherWaechter([p.pid for _k, p, _logf, _n in procs], speicher_grenze_gb(), out).start()
+    waechter = None
+    fertig = False
     try:
-        return _teile_abwarten(run_id, procs, t0, timeout, out, waechter)
+        for k, files in enumerate(parts, 1):
+            tdir = run_tmp / f"teil{k}"
+            tdir.mkdir(mode=0o700)
+            logf = open(RUNS / f"{run_id}.teil{k}.log", "wb")
+            with abbruch_aufgeschoben():
+                try:
+                    cmd = command + files if gemeinsam else mit_vorrang(command + files)
+                    p = subprocess.Popen(cmd, cwd=workdir,
+                                         env={**env, "TMPDIR": str(tdir), "STUDIO_TEIL": str(k)}, stdout=logf,
+                                         stderr=subprocess.STDOUT, start_new_session=not gemeinsam)
+                except BaseException:
+                    logf.close()
+                    raise
+                procs.append((k, p, logf, len(files)))
+        log(out, f"{len(parts)} Teile gestartet ({sum(n for *_, n in procs)} Dateien)")
+        if not gemeinsam:  # Für Kurzläufe überwacht der äußere Prozess Zeit und Speicher.
+            waechter = SpeicherWaechter([p.pid for _k, p, _logf, _n in procs], speicher_grenze_gb(), out).start()
+        rc = _teile_abwarten(run_id, procs, t0, timeout, out, waechter)
+        fertig = True
+        return rc
     finally:
-        waechter.stop()
+        # #6795: Endet der Lauf mit einer Ausnahme (Abbruch, Client weg, Fehler), laufen die Teile sonst weiter.
+        if not fertig or any(p.poll() is None for _k, p, _logf, _n in procs):
+            reste_beenden([p for _k, p, _logf, _n in procs], out, "Abbruch", gemeinsam=gemeinsam)
+        if waechter is not None:
+            waechter.stop()
 
 
 def _teile_abwarten(run_id, procs, t0, timeout, out, waechter):
@@ -1172,37 +1424,6 @@ def kurz_rechnen(run_id, root, workdir, setup, teile, *command, mac=False):
     return run_parts(run_id, workdir, list(command), env, run_tmp, parts, None, sys.stdout, gemeinsam=True)
 
 
-def kurz_beenden(p, out):
-    """Nur vor dem Abholen des eigenen Gruppenführers. Auch Kinder mit eigener Sitzung berücksichtigen."""
-    try:
-        # Frische Abstammung statt gespeicherter PIDs oder Gruppen aus früheren Messungen.
-        tabelle = ps_tabelle()
-        kinder = {}
-        for pid, ppid, _pgid, _rss in tabelle:
-            kinder.setdefault(ppid, []).append(pid)
-        offen = [p.pid]
-        gesehen = {p.pid, os.getpid()}
-        for pid in offen:
-            for kind in kinder.get(pid, ()):
-                if kind not in gesehen:
-                    gesehen.add(kind)
-                    offen.append(kind)
-        fremde_gruppen = {pid for pid, _ppid, gruppe, _rss in tabelle if gruppe != p.pid}
-        for pid in reversed(offen[1:]):
-            if pid in fremde_gruppen:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    continue
-    except (OSError, subprocess.SubprocessError, ValueError) as e:
-        log(out, f"Kurzlauf: Nachkommen nicht vollständig prüfbar ({type(e).__name__})")
-    try:
-        os.killpg(p.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        log(out, "Kurzlauf: Gruppe bereits beendet")
-    p.wait()
-
-
 def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out, teile=1):
     kurz = meta.get("kurz") is True
     mac = mac_rolle()
@@ -1218,15 +1439,18 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
         # Kein Platz oder Takt-Suite: Der Lauf hat nie begonnen. Status nicht auf „läuft“ stehen lassen (#6518).
         if vorrang_fh is not None:
             vorrang_fh.close()
-        meta.update({"status": "abgewiesen", "rc": e.code if isinstance(e.code, int) else 1, "ende": time.time()})
+        meta.update({"status": "abgebrochen" if isinstance(e, Abbruch) else "abgewiesen",
+                     "rc": e.code if isinstance(e.code, int) else 1, "ende": time.time()})
         (RUNS / f"{run_id}.json").write_text(json.dumps(meta))
         raise
     rc = 1
-    abgewiesen = False
+    abgewiesen = abgebrochen = False
     # Eigenes TMPDIR je Lauf: Parallele Läufe teilen sich sonst z. B. $TMPDIR/daten (cloud-api).
     run_tmp = CI / "tmp" / run_id
     try:
-        with Lock(root.parent / f"{root.name}.lock"):
+        def warten(halter):
+            log(out, f"Arbeitsbereich {root.name} belegt von Lauf {halter}, warte …")
+        with Lock(root.parent / f"{root.name}.lock", run_id, warten):
             if not im_kind and not takt and takt_laeuft():              # Takt begann waehrend des Wartens auf den Arbeitsbereich
                 abgewiesen = True
                 log(out, TAKT_GRUND)
@@ -1256,49 +1480,61 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
                     log(out, f"Ende rc={rc} nach {time.monotonic() - t0:.1f} s")
                     return rc
                 cmd = mit_vorrang(command)
-            p = subprocess.Popen(cmd, cwd=workdir, env=env, stdin=subprocess.DEVNULL if im_kind else None,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-            def pump():
-                for line in iter(p.stdout.readline, b""):
-                    out.write(line.decode("utf-8", "replace"))
-                    out.flush()
-            reader = threading.Thread(target=pump, daemon=True)
-            reader.start()
-            waechter = SpeicherWaechter([p.pid], speicher_grenze_gb(), out).start()
+            p, waechter, fertig = None, None, False
             try:
-                rest = max(0, timeout - (time.monotonic() - t0)) if im_kind else timeout
-                rc = p.wait(timeout=rest)
-            except subprocess.TimeoutExpired:
-                if im_kind:
-                    kurz_beenden(p, out)
-                    if kurz:
-                        log(out, "Kurzlauf zu lang, bitte mit --normal starten")
-                else:
-                    for sig in (signal.SIGTERM, signal.SIGKILL):
-                        try:
-                            os.killpg(p.pid, sig)
-                            p.wait(timeout=5)
-                            break
-                        except ProcessLookupError:
-                            break
-                        except subprocess.TimeoutExpired:
-                            continue
-                log(out, f"Zeitlimit {timeout} s überschritten, abgebrochen")
-                rc = 124
+                with abbruch_aufgeschoben():        # #6795 M1: das Kind ist ab seinem Start in `p`
+                    p = subprocess.Popen(cmd, cwd=workdir, env=env, stdin=subprocess.DEVNULL if im_kind else None,
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+
+                def pump():
+                    for line in iter(p.stdout.readline, b""):
+                        out.write(line.decode("utf-8", "replace"))
+                        out.flush()
+                reader = threading.Thread(target=pump, daemon=True)
+                reader.start()
+                waechter = SpeicherWaechter([p.pid], speicher_grenze_gb(), out).start()
+                try:
+                    rest = max(0, timeout - (time.monotonic() - t0)) if im_kind else timeout
+                    rc = p.wait(timeout=rest)
+                except subprocess.TimeoutExpired:
+                    if im_kind:
+                        reste_beenden([p], out, "Zeitgrenze", sofort=True)
+                        if kurz:
+                            log(out, "Kurzlauf zu lang, bitte mit --normal starten")
+                    else:
+                        for sig in (signal.SIGTERM, signal.SIGKILL):
+                            try:
+                                os.killpg(p.pid, sig)
+                                p.wait(timeout=5)
+                                break
+                            except ProcessLookupError:
+                                break
+                            except subprocess.TimeoutExpired:
+                                continue
+                    log(out, f"Zeitlimit {timeout} s überschritten, abgebrochen")
+                    rc = 124
+                fertig = True
             finally:
-                waechter.stop()
+                if p is not None and (not fertig or (not im_kind and p.poll() is None)):     # #6795: Abbruch, Client weg, Fehler
+                    reste_beenden([p], out, "Abbruch")
+                if waechter is not None:
+                    waechter.stop()
             if waechter.ausgeloest:
                 rc = RC_SPEICHER
             reader.join(timeout=5)
             log(out, f"Ende rc={rc} nach {time.monotonic() - t0:.1f} s")
     except SystemExit as e:
         rc = e.code if isinstance(e.code, int) else 1
+        if isinstance(e, Abbruch):
+            abgebrochen = True
+            log(out, f"Lauf abgebrochen ({_ABBRUCH['grund'] or 'Signal'}), rc {rc}")
     finally:
         slot_fh.close()
         if vorrang_fh is not None:
             vorrang_fh.close()                          # gibt den Vorrang frei (#6518)
         shutil.rmtree(run_tmp, ignore_errors=True)
-        meta.update({"status": "abgewiesen" if abgewiesen else "fertig", "rc": rc, "ende": time.time()})
+        meta.update({"status": "abgewiesen" if abgewiesen else "abgebrochen" if abgebrochen else "fertig", "rc": rc,
+                     "ende": time.time()})
         (RUNS / f"{run_id}.json").write_text(json.dumps(meta))
     return rc
 

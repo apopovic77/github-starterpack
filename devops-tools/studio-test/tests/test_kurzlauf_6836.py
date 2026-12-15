@@ -1,9 +1,11 @@
 """#6836: eigener Kurzplatz, echte Sperren und Prozesse, ohne SSH oder Dienst."""
 import fcntl
+import io
 import json
 import os
 import runpy
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -103,9 +105,87 @@ def test_kein_zugriff(server, monkeypatch, fall):
     assert exc.value.code == 75 and not list(server.RUNS.glob("*.json"))
 
 
-def test_privater_aufruf_ist_kein_gate_befehl(server):
-    with pytest.raises(SystemExit):
-        server.main(["_kurz", "lauf"], from_gate=True)
+def test_privater_aufruf_ist_kein_gate_befehl(server, monkeypatch, capsys):
+    monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "studio-ci _kurz lauf")
+    monkeypatch.setattr(server, "ungesund", lambda: None)
+    with pytest.raises(SystemExit) as exc:
+        server.main(["gate"])
+    assert exc.value.code == 2 and "unbekannt: _kurz" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("grund", ["abbruch", "zeitgrenze", "haengt"])
+def test_belegen_vor_dem_abholen(server, monkeypatch, grund):
+    """Sowohl ein Signal mitten in Popen als auch der Fristablauf erreichen das noch eigene Kind."""
+    ci = server
+    ereignisse = []
+    pid = 314159
+    tabelle = [(pid, os.getpid(), pid, 1), (pid + 1, pid, pid + 1, 1),
+               (pid + 2, 1, pid + 2, 1)]
+    belegen = getattr(ci, "lauf_belegen", None)
+
+    def zuordnung(zeilen, wurzeln):
+        assert kind.returncode is None and wurzeln == {pid}
+        ereignisse.append("belegt")
+        return belegen(zeilen, wurzeln)
+
+    class Kind:
+        returncode = None
+        stdout = io.BytesIO()
+
+        def wait(self, timeout=None):
+            assert timeout is not None
+            if "belegt" not in ereignisse:
+                raise subprocess.TimeoutExpired("kurz", timeout)
+            ereignisse.append("abholen")
+            if grund == "haengt":
+                raise subprocess.TimeoutExpired("kurz", timeout)
+            self.returncode = -9
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    kind = Kind()
+    kind.pid = pid
+
+    def starten(cmd, **kw):
+        assert "_kurz" in cmd and kw["start_new_session"]
+        if grund == "abbruch":
+            ci._abbruch_signal(signal.SIGTERM, None)
+        return kind
+
+    monkeypatch.setattr(ci.subprocess, "Popen", starten)
+    monkeypatch.setattr(ci, "ps_tabelle", lambda: tabelle)
+    monkeypatch.setattr(ci, "lauf_belegen", zuordnung, raising=False)
+    monkeypatch.setattr(ci.os, "killpg", lambda p, sig: ereignisse.append(("gruppe", p, sig)))
+    monkeypatch.setattr(ci.os, "kill", lambda p, sig: ereignisse.append(("kind", p, sig)))
+    monkeypatch.setattr(ci, "TERM_WARTEN_S", 0.1, raising=False)
+    monkeypatch.setattr(ci, "_kind_beendet", lambda p: True, raising=False)
+    monkeypatch.setattr(ci, "_lebt", lambda p: False)
+    monkeypatch.setattr(ci.SpeicherWaechter, "start", lambda self: self)
+    monkeypatch.setattr(ci.SpeicherWaechter, "stop", lambda self: None)
+    root = ci.WS / "labor"
+    lauf = "20261215-110000-aabbcc"
+    ausgabe = io.StringIO()
+
+    def ausfuehren():
+        return ci.execute(lauf, {"kurz": True}, root, root, "none", ["test"], 1, 0, ausgabe)
+
+    if grund == "abbruch":
+        assert ausfuehren() == 143
+        assert _meta(ci)["status"] == "abgebrochen"
+        signale = [signal.SIGTERM, signal.SIGKILL]
+    else:
+        assert ausfuehren() == 124
+        assert _meta(ci)["rc"] == 124
+        assert ("endet nicht" in ausgabe.getvalue()) == (grund == "haengt")
+        signale = [signal.SIGKILL]
+    erwartet = []
+    for sig in signale:
+        erwartet.extend(["belegt", ("gruppe", pid, sig), ("kind", pid + 1, sig)])
+    assert ereignisse == erwartet + ["abholen"]
+    platz, _, _ = ci.take_slot(ausgabe, 0, kurz=True)
+    platz.close()
 
 
 def test_hintergrund(server, monkeypatch):
