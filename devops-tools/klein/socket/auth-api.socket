@@ -1,0 +1,11 @@
+# #6834: systemd holds the port, auth-api only takes it over (uvicorn --fd 3). A request during a restart waits in
+# the backlog instead of failing with 502.
+[Unit]
+Description=Auth API, Port
+
+[Socket]
+ListenStream=127.0.0.1:8050
+Backlog=2048
+
+[Install]
+WantedBy=sockets.target

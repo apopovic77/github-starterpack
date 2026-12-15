@@ -233,6 +233,12 @@ Wenn der User sagt **"Mach eine neue API"** oder **"Mach eine React App"**, folg
 
 ---
 
+## Kleine Änderung sofort ausrollen
+
+Für eine einzelne Änderung ohne Migration: `devops-tools/klein/rel-klein.sh`, Anleitung in `devops-tools/klein/README.md`. Es rollt aus, prüft und stellt bei rotem Befund selbst zurück. Dort liegt auch die Vorlage für einen Neustart ohne Ausfall.
+
+---
+
 ## 1️⃣ React Web-App (Vite/React/TypeScript)
 
 ### Use Cases
