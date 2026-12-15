@@ -14,6 +14,7 @@
 set -u
 NEU=${1:?sha}; ZWEIG=${2:?zweig}; LOG=${3:?suite-log}; cd "${4:-.}" || exit 1
 z(){ date -u +%H:%M:%SZ; }
+PROT=$(git rev-parse --git-path klein-release.log)   # nicht .git/…: in einem verknuepften Arbeitsordner ist .git eine Datei
 nein(){ echo "$1"; exit "${2:-1}"; }
 KONF=${KLEIN_CONF:-.devops/klein.conf}               # anderer Ort nur fuer den ersten Lauf, bevor die Datei auf main ist
 [ -f "$KONF" ] || nein "$KONF fehlt"
@@ -22,8 +23,10 @@ KONF=${KLEIN_CONF:-.devops/klein.conf}               # anderer Ort nur fuer den 
 : "${REPO:?}" "${SSH_ZIEL:?}" "${BASIS:?}" "${HEALTH:?}" "${EINHEIT:?}"
 grep -q "^.*Ende rc=0" "$LOG" 2>/dev/null && ! grep -qE "^(FAILED|ERROR)" "$LOG" || nein "Suite nicht gruen" 9
 git fetch -q origin; ALT=$(git rev-parse origin/main)
-[ "$(git branch --show-current)" = dev ] && [ -z "$(git status --porcelain)" ] && [ "$(git rev-parse HEAD)" = "$ALT" ] \
-  && [ "$(git rev-parse origin/dev)" = "$ALT" ] && [ "$(git rev-parse "origin/$ZWEIG")" = "$NEU" ] \
+# dev darf main um Commits voraus sein, die zusammen nichts aendern (Rest eines abgebrochenen Laufs), nie um Inhalt
+[ "$(git branch --show-current)" = dev ] && [ -z "$(git status --porcelain)" ] \
+  && [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/dev)" ] && git merge-base --is-ancestor "$ALT" HEAD \
+  && git diff --quiet "$ALT" HEAD && [ "$(git rev-parse "origin/$ZWEIG")" = "$NEU" ] \
   || nein "Ausgangsstand passt nicht (dev sauber und gleich main? Zweig gepusht?)"
 for p in ${MIGRATION:-alembic migrations}; do
   [ -z "$(git diff --name-only "$ALT...$NEU" -- "$p")" ] || nein "enthaelt eine Migration ($p): kein kleiner Weg"
@@ -45,7 +48,7 @@ ZIEL
 ausrollen(){
   local h id=""; h=$(git rev-parse HEAD); echo "$1 ${h:0:7} Start $(z)"
   git push -q origin dev || return 1
-  ./devops release > .git/klein-release.log 2>&1 || { tail -3 .git/klein-release.log; return 1; }
+  ./devops release > "$PROT" 2>&1 || { echo "  ./devops release scheitert"; tail -3 "$PROT"; return 1; }
   for _ in $(seq 1 24); do
     id=$(gh run list -R "$REPO" -b main -L 5 --json databaseId,headSha -q ".[]|select(.headSha==\"$h\")|.databaseId" | head -1)
     [ -n "$id" ] && break; sleep 3
@@ -55,7 +58,7 @@ ausrollen(){
 }
 git merge -q --no-edit "$NEU" || { git merge --abort; nein "Zusammenfuehren scheitert"; }
 # heraus muss genau der Inhalt kommen, ueber den die Suite gelaufen ist
-git diff --quiet "$NEU" HEAD || { git reset -q --keep "$ALT"; nein "main hat Inhalt, den die Suite nicht kennt: Zweig auffrischen"; }
+git diff --quiet "$NEU" HEAD || { git reset -q --keep origin/dev; nein "main hat Inhalt, den die Suite nicht kennt: Zweig auffrischen"; }
 if ausrollen vor && [ "${PROBE_ROT:-0}" != 1 ]; then echo "fertig $(z), Rueckweg: $ALT"; exit 0; fi
 echo "ROT, zurueck auf ${ALT:0:7}"
 git restore --source="$ALT" --staged --worktree :/ && git commit -q -m "revert: ${NEU:0:7} zurueck, Befund nach dem Ausrollen rot" \

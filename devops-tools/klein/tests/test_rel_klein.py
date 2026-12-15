@@ -49,9 +49,9 @@ def welt(tmp_path):
         _git(w, "checkout", "-q", "dev")
         return sha
 
-    def lauf(sha, suite="10 passed\nEnde rc=0\n", **umgebung):
+    def lauf(sha, suite="10 passed\nEnde rc=0\n", ordner=None, **umgebung):
         (tmp_path / "suite.log").write_text(suite)
-        r = subprocess.run(["bash", str(SKRIPT), sha, "z", str(tmp_path / "suite.log"), str(w)], capture_output=True,
+        r = subprocess.run(["bash", str(SKRIPT), sha, "z", str(tmp_path / "suite.log"), str(ordner or w)], capture_output=True,
                            text=True, env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "ROT": "", **umgebung})
         live = (tmp_path / "live").read_text().split() if (tmp_path / "live").exists() else []
         return r.returncode, r.stdout + r.stderr, live
@@ -65,6 +65,35 @@ def _main(welt):
 def test_gruen_geht_live(welt):
     rc, aus, live = welt.lauf(welt.zweig())
     assert rc == 0 and "fertig" in aus and live == ["neu"] and _main(welt) == "neu"
+
+
+def test_im_verknuepften_arbeitsordner(welt, tmp_path):
+    """Found on the first real run: there `.git` is a file, and a log path below it fails."""
+    sha = welt.zweig()
+    _git(welt.w, "checkout", "-q", "--detach")
+    _git(welt.w, "worktree", "add", "-q", str(tmp_path / "verknuepft"), "dev")
+    rc, aus, live = welt.lauf(sha, ordner=tmp_path / "verknuepft")
+    assert rc == 0, aus
+    assert live == ["neu"] and _main(welt) == "neu"
+
+
+def test_scheitert_das_ausrollen_selbst_ist_der_naechste_lauf_moeglich(welt):
+    """`./devops release` fails both ways: nothing went live, dev carries commits without content. A branch with the
+    revert reverted must go out afterwards."""
+    sha = welt.zweig()
+    (welt.w / "devops").chmod(0o644)
+    _git(welt.w, "config", "core.fileMode", "false")
+    rc, _, live = welt.lauf(sha)
+    assert rc == 5 and live == [] and _main(welt) == "alt"
+    (welt.w / "devops").chmod(0o755)
+    _git(welt.w, "checkout", "-qb", "z2", "origin/dev")
+    _git(welt.w, "revert", "--no-edit", "HEAD")
+    neu = _git(welt.w, "rev-parse", "HEAD")
+    _git(welt.w, "push", "-q", "origin", "z2:z", "--force")
+    _git(welt.w, "checkout", "-q", "dev")
+    rc, aus, live = welt.lauf(neu)
+    assert rc == 0, aus
+    assert live == ["neu"] and _main(welt) == "neu"
 
 
 def test_rot_stellt_selbst_zurueck(welt):
