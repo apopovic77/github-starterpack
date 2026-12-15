@@ -188,6 +188,9 @@ bleibt lokal. Die Kombination `--kurz --local` ist ungültig.
 - Auf studio gibt es für die Entwicklung einen zusätzlichen Platz (`kurz.lock`). Er bleibt auch bei
   drei belegten Plätzen und während der Takt-Suite verfügbar. Ein zweiter Kurzlauf wartet bis
   `TEST_WAIT`. Die Arbeitsbereiche tragen den Vorsatz `kurz-`.
+  Für alle Plätze öffnet `take_slot` die Sperrdatei ohne Kürzen und ohne symbolischen Verweisen zu folgen.
+  Bei Verbindungsabbruch gilt die Aufräumregel aus #6795. Nach 300 Sekunden entfallen die
+  Schonfrist vor KILL und der erste TERM. Das Abholen hat eine eigene Frist und meldet hängende Prozesse.
 - Der Server begrenzt auf vier Teile und verteilt darauf alle ausgewählten Dateien. Eine kürzere
   Frist bleibt erhalten. Die 300 Sekunden beginnen nach Erhalt des Platzes und der Arbeitsbereichssperre.
   Einrichtung und alle Teile teilen sich diese Frist. Die Übertragung und das Warten kommen hinzu.
@@ -203,6 +206,25 @@ bleibt lokal. Die Kombination `--kurz --local` ist ungültig.
   zusätzliche Dauer, die ganze auth-api unter fünf Minuten ab Aufruf. Diese Messung steht noch aus.
   Zurück mit `STUDIO_CI_KURZ=0` für neue Aufrufe, für den vollständigen Rückweg beide Programme
   aus der Sicherung herstellen. Zuletzt geprobt im Labor mit `tests/test_kurzlauf_6836.py`.
+
+### Abbruch und Abriss (#6795, 15.12.2026)
+
+- **Abriss der Verbindung:** Ohne `--detach` hängt ein Lauf am ssh-Kanal (ohne pty, sshd schickt beim Abriss kein
+  Signal). Ein Wächter prüft alle 0,5 s, ob stdout aufgelegt ist (`poll()` meldet `POLLHUP`, unter Linux `POLLERR`)
+  oder der Elternprozess 1 geworden ist. Dann gehen stdout und stderr nach `/dev/null` (das Lauf-Log schreibt weiter),
+  ins Log kommt „Verbindung zum Client weg, Lauf wird beendet (#6795)“, und der Lauf beendet sich wie bei einem SIGTERM.
+  Ein Schreibfehler auf stdout löst dasselbe aus. Gemessen auf studio am 15.12.: binnen 0,5 s nach dem Abriss.
+- **Signale:** SIGTERM, SIGHUP und SIGINT beenden einen Lauf über `Abbruch` (rc 143): alle Teile samt Gruppen und
+  Nachkommen, wie der Speicherwächter sie kennt (TERM, nach 5 s KILL), dann Platz, Arbeitsbereich, `tmp` und Meta
+  frei, Status `abgebrochen`. Auch ein Lauf, der noch auf Platz oder Arbeitsbereich wartet, endet so. Gilt auch für
+  `--detach`, dort aber nur bei einem bewussten `kill`: Ein `--detach`-Lauf hängt nicht am Kanal.
+- **Halter des Arbeitsbereichs:** Wer `ws/<bereich>.lock` hält, schreibt seine Lauf-ID hinein. Ein Lauf, der wartet,
+  schreibt einmal „Arbeitsbereich <bereich> belegt von Lauf <id>, warte …“ ins Log.
+- **Grenze:** SIGKILL auf `studio-ci` selbst lässt sich nicht abfangen; dann bleiben die Teile wie vor #6795.
+- **Anlass:** Am 15.12. lief eine in GitHub abgebrochene Takt-Suite auf studio 17 min weiter, hielt den Arbeitsbereich
+  `release-cloud-api` und ließ fünf Teile als Waisen zurück (Cloud-release, #6795).
+- **Rückweg:** die vorige `studio-ci` zurück an ihren Ort (Punkt 2 unter „Einrichtung auf studio“). Zuletzt geprobt:
+  noch nicht.
 
 ### Vorrang der Takt-Suite (#6518, 13.12.2026)
 
