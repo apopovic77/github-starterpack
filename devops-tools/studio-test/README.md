@@ -152,7 +152,11 @@ auf. Dann baut studio-ci ohne Vorgabe und schreibt einen Hinweis in die Ausgabe.
 
 ### Grenzen je Lauf
 
-- **Zeit:** höchstens 30 min, danach endet der Lauf mit rc 124 („Zeitlimit … überschritten“).
+- **Zeit:** Vorgabe und Grenze 30 min, danach endet der Lauf mit rc 124 („Zeitlimit … überschritten“).
+  Für die Rolle `takt` aus dem Zwangsbefehl nimmt der Server bis zu 45 min an (#6781). Der Client reicht dafür
+  `--timeout 2700` weiter. Ältere Clients oder Server, Entwicklungsläufe und lokale Ersatzläufe begrenzen weiter
+  auf 30 min. Die Wartezeit auf einen Platz bleibt getrennt. Rückweg durch Zurücksetzen der Anforderung auf
+  1800 Sekunden und der beiden Programme auf die vorige Fassung.
 - **Speicher (#4720):** Alle Prozesse eines Laufs zusammen dürfen höchstens `STUDIO_CI_SPEICHER_GB`
   belegen, Vorgabe 8 GB, gekappt auf 16. Gezählt wird die RSS jedes Prozesses in der Gruppe eines
   Startprozesses und jedes Nachkommen, auch mit eigener Sitzung. Bei `teile=N` gilt die Grenze für alle
