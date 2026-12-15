@@ -43,6 +43,8 @@ def ci(tmp_path, monkeypatch):
     for name, pfad in {"HOME": home, "CI": home / "ci", "WS": home / "ci" / "ws", "CACHE": home / "ci" / "cache",
                        "RUNS": home / "ci" / "runs", "SLOTS": home / "ci" / "slots"}.items():
         monkeypatch.setattr(m, name, pfad)
+    # Die echte Takt-Suite auf studio darf die Speicherprobe nicht verdrängen.
+    monkeypatch.setattr(m, "VORRANG_DATEI", tmp_path / "geteilt" / "takt.lock")
     monkeypatch.setattr(m, "SPEICHER_INTERVALL", 0.2, raising=False)
     monkeypatch.setenv("STUDIO_CI_SPEICHER_GB", "0.1")
     m.ensure_dirs()
