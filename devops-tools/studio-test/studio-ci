@@ -1549,7 +1549,11 @@ def _pg_beleg(ordner, prozesse, *, alt=False):
     if len(zeilen) < 5 or not all(zeilen[i].isdigit() for i in (0, 2, 3)):
         return None
     pid, start, port = int(zeilen[0]), int(zeilen[2]), zeilen[3]
-    if (pid <= 1 or Path(zeilen[1]) != (ordner / "d").resolve()
+    # macOS behält -D unter /tmp in postmaster.pid bei, auch wenn /tmp
+    # auf /private/tmp zeigt. Nur die beiden Schreibweisen des eigenen
+    # Datenordners gelten, der Prozessaufruf muss weiterhin genau passen.
+    daten = ordner / "d"
+    if (pid <= 1 or Path(zeilen[1]) not in (daten, daten.resolve())
             or zeilen[4] != str(ordner)):
         return None
     vater, args = prozesse.get(pid, (None, []))
@@ -1642,7 +1646,7 @@ def testdatenbanken(run_id, takt, out):
                 _pg_vorher(basis, out)
                 if takt and _pg_frei() < 8:
                     log(out, "studio: kein Platz für Testdatenbanken")
-                    raise SystemExit(RC_TESTDATENBANK)
+                    raise SystemExit(RC_VORRANG)  # studio voll, kein Urteil über den Code
                 lauf.mkdir(mode=0o700)
                 lfd = stack.enter_context(_pg_ordner(lauf))
                 fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1753,7 +1757,6 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
             log(out, f"Arbeitsbereich {root.name} belegt von Lauf {halter}, warte …")
         with Lock(root.parent / f"{root.name}.lock", run_id, warten), testdatenbanken(run_id, takt, out):
             if normal and takt_laeuft():              # Takt begann waehrend des Wartens auf den Arbeitsbereich
-                abgewiesen = True
                 log(out, TAKT_GRUND)
                 raise SystemExit(RC_VORRANG)
             platz = "Mac" if mac else ("Kurzplatz" if kurz else f"Platz {slot}/{MAX_SLOTS}")
@@ -1829,6 +1832,7 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
             log(out, f"Ende rc={rc} nach {time.monotonic() - t0:.1f} s")
     except SystemExit as e:
         rc = e.code if isinstance(e.code, int) else 1
+        abgewiesen = rc == RC_VORRANG
         if isinstance(e, Abbruch):
             abgebrochen = True
             if isinstance(e, Verdraengt):

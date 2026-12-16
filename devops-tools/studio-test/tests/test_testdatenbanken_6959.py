@@ -2,6 +2,7 @@
 import importlib.machinery
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -124,7 +125,10 @@ def test_platz_vor_teststart(ci, frei):
     ci._pg_frei = lambda: frei
     out = io.StringIO()
     rc = _lauf(ci, "open('teststart', 'w').close()", out)
-    assert rc == (77 if frei < 8 else 0)
+    assert rc == (75 if frei < 8 else 0)
+    meta = json.loads((ci.RUNS / f"{ID}.json").read_text())
+    assert meta["status"] == ("abgewiesen" if frei < 8 else "fertig")
+    assert meta["rc"] == rc
     assert (ci.CI / "ws/teststart").exists() == (frei >= 8)
     assert ("studio: kein Platz für Testdatenbanken" in out.getvalue()) == (frei < 8)
 
@@ -181,6 +185,22 @@ def test_altbestand(ci, fall):
     if fall == "waechter":
         tabelle[987] = (1, ["sh", "-c", "...", "waechter", str(o), "pg_ctl"])
     assert bool(ci._pg_beleg(o, tabelle, alt=True)) == (fall == "verwaist")
+
+
+@pytest.mark.parametrize("schreibweise", ["aufruf", "aufgeloest", "fremd"])
+def test_datenpfad_unter_tmp_alias(ci, schreibweise):
+    # macOS: /tmp verweist auf /private/tmp. PostgreSQL schreibt den -D-Pfad
+    # dort unverändert in postmaster.pid. Den Alias auch auf Linux nachbilden.
+    alias = ci.CI / "tmp"
+    alias.symlink_to(ci._PG_ALT, target_is_directory=True)
+    o = alias / "agpgabcdefgh"
+    d = o / "d"
+    d.mkdir(parents=True)
+    pfad = {"aufruf": d, "aufgeloest": d.resolve(), "fremd": d.parent / "andere"}[schreibweise]
+    (d / "postmaster.pid").write_text(f"123\n{pfad}\n{int(time.time()) - 600}\n39876\n{o}\n")
+    cmd = ["postgres", "-D", str(d), "-p", "39876", "-k", str(o),
+           "-c", "listen_addresses=", "-c", "fsync=off"]
+    assert bool(ci._pg_beleg(o, {123: (1, cmd)}, alt=True)) == (schreibweise != "fremd")
 
 
 def test_ipcs_zaehlt_alle_benutzer(ci):

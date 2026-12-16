@@ -227,8 +227,10 @@ bleibt lokal. Die Kombination `--kurz --local` ist ungültig.
 - Vor der Takt-Suite werden nach dem Aufräumen alle belegten System-V-Segmente aus
   `ipcs -m` gegen `kern.sysv.shmmni` gezählt. Bei weniger als acht freien Segmenten
   endet der Lauf vor der Einrichtung mit „studio: kein Platz für Testdatenbanken“
-  und rc 77. Eine fehlgeschlagene Messung hat dieselbe Rückgabe und eine eigene
-  Meldung. Das ist eine Momentaufnahme. Die Systemgrenzen bleiben unverändert.
+  und rc 75 (abgewiesen). Die Takt-Suite nutzt dann wie bei vollen Plätzen den
+  Runner und meldet die dort ausgelassenen Postgres- und pwsh-Tests. Eine
+  fehlgeschlagene Messung liefert rc 77 mit eigener Meldung. Die Prüfung ist
+  eine Momentaufnahme. Die Systemgrenzen bleiben unverändert.
 - Prüfen mit `tests/test_testdatenbanken_6959.py` einschließlich Wegwerf-PostgreSQL.
   Rückweg durch Wiederherstellen des vorigen Empfängers in einer Laufpause.
   Ohne Vorgabe nutzt der Helfer weiter /tmp. Noch kein Rückweg im Betrieb geprobt.
