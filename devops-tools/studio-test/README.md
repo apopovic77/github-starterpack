@@ -298,12 +298,27 @@ Bei einem alten Empfänger auf studio bleibt der bisherige Zielrechner erhalten.
   `STUDIO_TEST_MAC=0` am Kern, laufende Aufträge bis zum Ende belassen, danach die gesicherten
   Programme wiederherstellen. Der gemeinsame Rückweg im Betrieb steht noch aus.
 
+### Losgelöst rechnen und trotzdem nie verwaisen (#6989, 16.12.2026)
+
+`studio-test --detach --halten S` (60 bis 1800) startet einen Lauf, der einen Netzaussetzer übersteht und doch endet, wenn ihn niemand mehr abholt.
+
+- **Lebenszeichen:** Jeder Aufruf von `studio-test status <id>` oder `log <id>` verlängert die Frist. Fragt `S` Sekunden lang niemand, endet der Lauf wie bei einem Abriss: Status `abgebrochen`, rc 143, im Log „niemand fragt mehr nach diesem Lauf“. Platz, Arbeitsbereich und Vorrang sind dann frei.
+- **Bis zur ersten Nachfrage** gelten höchstens 90 s (`HALTEN_ANFANG_S`). Ging die Antwort auf den Start verloren, kennt niemand die Lauf-ID, und ein zweiter Versuch muss nicht lange auf den Arbeitsbereich warten.
+- **`status`** nennt einen losgelösten Lauf `verloren`, wenn sein Prozess weg ist, ohne ein Ergebnis zu hinterlassen, etwa nach einem Neustart von studio.
+- Ohne `--halten` bleibt `--detach` wie bisher.
+- **Reihenfolge beim Einspielen:** zuerst `studio-ci` auf studio, dann `studio-test` am Kern. Ein altes `studio-ci` lehnt `halten=` ab („run: Argumente“), es startet dann nichts.
+- **Rückweg:** die vorige Fassung beider Programme aus der Sicherung. Vorher muss `suite.yml` der cloud-api wieder ohne `--halten` laufen.
+- **Grenze:** Ein SIGKILL auf `studio-ci` lässt die Teile stehen, wie bei #6795.
+- **Anlass:** Am 16.12. riss um 03:44Z die Verbindung der Takt-Suite nach 10 min, der ganze Lauf war verloren.
+- Tests: `tests/test_halten_6989.py`.
+
 ### Vorrang der Takt-Suite (#6518, 13.12.2026)
 
 Jeder Benutzer hat eigene Plätze. Ohne Abstimmung verdrängten Entwicklungsläufe (`agentos-ci`) die Takt-Suite (`agentos-release`), Teile liefen in die Grenze von 1800 s.
 - Ein Lauf mit `STUDIO_CI_ROLLE=takt` hält eine geteilte Sperre auf `/Users/Shared/agentos-ci/takt.lock` (`STUDIO_CI_VORRANG`). Ein normaler Entwicklungslauf prüft sie vor der Lauf-ID (auch mit `--detach`), während er auf einen Platz wartet, mit dem Platz und noch einmal nach der Sperre seines Arbeitsbereichs, vor dem Setup: Ist sie gehalten, endet er mit rc 75 und „Takt-Suite laeuft auf studio …“. Ohne `--detach` rechnet der Client ihn wie bei vollen Plätzen auf arkserver, mit `--detach` bekommt der Aufrufer rc 75 und den Grund. Ein Lauf, der so oder wegen voller Plätze nie begann, steht im Status als `abgewiesen` mit rc.
 - Die Rolle setzt nur der Zwangsbefehl in der root-eigenen `authorized_keys` von agentos-release: `command="STUDIO_CI_ROLLE=takt STUDIO_CI_SPEICHER_GB=8 /Users/agentos-ci/bin/studio-ci gate",…`.
-- Aufhalten kann ein Entwicklungslauf die Suite nicht: Sie nimmt die Sperre ohne zu warten und läuft notfalls ohne Vorrang weiter (Hinweis „Vorrang der Takt-Suite nicht gesetzt“).
+- Aufhalten kann ein Entwicklungslauf die Suite nicht: Sie versucht die Sperre höchstens 5 s lang (`VORRANG_WARTEN_S`) und läuft notfalls ohne Vorrang weiter (Hinweis „Vorrang der Takt-Suite nicht gesetzt“).
+- **Nacheinander prüfen (seit 16.12.2026):** Entwicklungsläufe prüfen mit einer kurzen exklusiven Sperre. Prüften zwei im selben Augenblick, hielt einer den anderen für den Takt und gab mit rc 76 auf. Gemessen: rund 10 % Fehlmeldungen bei drei Prüfern, und ein Takt verlor in 3 von 32 Versuchen seinen Vorrang. Jetzt stehen Prüfer an `~/ci/slots/vorrang-pruefung.lock` an. Tests: `tests/test_vorrang_wettlauf_6989.py`.
 - **Einrichten:** `install -d -o root -g wheel -m 0755 /Users/Shared/agentos-ci` und `install -o agentos-release -g staff -m 0644 /dev/null /Users/Shared/agentos-ci/takt.lock`, dann den Zwangsbefehl von agentos-release um `STUDIO_CI_ROLLE=takt` ergänzen.
 - **Rückweg:** `STUDIO_CI_ROLLE=takt` aus dem Zwangsbefehl nehmen; ohne gehaltene Sperre ändert sich nichts.
 - **Auf studio seit 13.12.2026 15:16Z** (Gate 1ef5bc7c, Sicherungen `/var/root/studio-ci.vor-6518-20261213T151649Z` und `/var/root/agentos-release-authorized_keys.vor-6518-20261213T151649Z`). Rückweg des Gates zuletzt geprobt am 13.12.2026: zurück auf afdd786a um 15:17:01Z, `ping` ok; wieder vor auf 1ef5bc7c um 15:17:03Z, `ping` ok.

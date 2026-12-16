@@ -69,6 +69,7 @@ KURZ_TEILE = 4
 # Entwicklungslauf prueft sie mit einer exklusiven Probe: Ist sie gehalten, startet er nicht (rc 75), und der Client
 # rechnet wie bei vollen Plaetzen auf arkserver. Laufende lange Tests weichen mit rc 76. Halten kann ein
 # Entwicklungslauf die Takt-Suite nicht: Sie nimmt die geteilte Sperre ohne zu warten und laeuft auch ohne sie.
+VORRANG_WARTEN_S = 5.0
 VORRANG_DATEI = Path(os.environ.get("STUDIO_CI_VORRANG", "/Users/Shared/agentos-ci/takt.lock"))
 RC_VORRANG = 75
 RC_VERDRAENGT = 76
@@ -1137,8 +1138,18 @@ def vorrang_nehmen(out):
     try:
         # Ohne O_CREAT: Die Datei legt die Einrichtung an (README), Besitzer agentos-release, 0644.
         fh = os.fdopen(os.open(VORRANG_DATEI, os.O_WRONLY | os.O_APPEND), "a")
-        fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        return fh
+        # Ein Entwicklungslauf, der gerade prueft (suite_laeuft), haelt die Sperre fuer Mikrosekunden exklusiv. Daran darf der
+        # Takt nicht fuer den ganzen Lauf seinen Vorrang verlieren (16.12.2026).
+        ende = time.monotonic() + VORRANG_WARTEN_S
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                return fh
+            except BlockingIOError:
+                if time.monotonic() >= ende:
+                    fh.close()
+                    raise
+                time.sleep(0.02)
     except (OSError, BlockingIOError) as e:
         log(out, f"Vorrang der Takt-Suite nicht gesetzt ({type(e).__name__}: {VORRANG_DATEI}), Lauf geht weiter")
         return None
@@ -1217,11 +1228,19 @@ def takt_laeuft() -> bool:
 
 
 def suite_laeuft() -> bool:
-    """Entwicklungslauf: haelt gerade eine Takt-Suite die geteilte Sperre? Eine fehlende Datei heisst nein."""
+    """Entwicklungslauf: haelt gerade eine Takt-Suite die geteilte Sperre? Eine fehlende Datei heisst nein.
+
+    Geprueft wird mit einer exklusiven Sperre, deshalb nacheinander: Zwei Laeufe, die im selben Augenblick pruefen, hielten
+    sich sonst gegenseitig fuer den Takt. Am 16.12.2026 verdraengte das einen Lauf, obwohl keine Suite rechnete."""
+    SLOTS.mkdir(parents=True, exist_ok=True)
+    with os.fdopen(os.open(SLOTS / "vorrang-pruefung.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w") as reihe:
+        fcntl.flock(reihe, fcntl.LOCK_EX)
+        return _suite_haelt()
+
+
+def _suite_haelt() -> bool:
     try:
         fh = open(VORRANG_DATEI, "r")
-    except FileNotFoundError:
-        return False
     except OSError:
         return False
     try:
