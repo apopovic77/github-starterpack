@@ -25,6 +25,7 @@ import hashlib
 import io
 import json
 import os
+import pwd
 import re
 import resource
 import select
@@ -1470,9 +1471,206 @@ def _teile_abwarten(run_id, procs, t0, timeout, out, waechter):
     return bad[0] if bad else 0
 
 
+# #6959. pg_ctl entkoppelt den Postmaster. Auch ein gesunder Postmaster
+# hat dann als Elternprozess 1. Über den Lauf entscheidet die Ordnersperre.
+_PG_ALT = Path("/tmp")
+_PG_NAME = re.compile(r"agpg[a-z0-9_]{8}")
+RC_TESTDATENBANK = 77
+
+
+def _pg_aktiv():
+    konto = pwd.getpwuid(os.geteuid())
+    return (konto.pw_name in ("agentos-ci", "agentos-release")
+            and CI == Path(konto.pw_dir) / "ci")
+
+
+def _pg_ausgabe(*cmd):
+    return subprocess.run(cmd, check=True, capture_output=True, timeout=8,
+                          env={"LC_ALL": "C"}, encoding="utf-8", errors="replace").stdout
+
+
+def _pg_frei():
+    grenze = int(_pg_ausgabe("/usr/sbin/sysctl", "-n", "kern.sysv.shmmni"))
+    text = _pg_ausgabe("/usr/bin/ipcs", "-m")
+    kopf, trenner, zeilen = text.partition("Shared Memory:")
+    if not trenner or "ID" not in kopf:
+        raise ValueError("ipcs ohne Kopf")
+    belegt = 0
+    for z in zeilen.splitlines():
+        if z.strip():
+            if not re.match(r"^\s*m\s+\d+\s", z):
+                raise ValueError("ipcs unbekannt")
+            belegt += 1
+    return grenze - belegt
+
+
+def _pg_prozesse():
+    tabelle = _pg_ausgabe("/bin/ps", "-axww", "-o", "uid=,pid=,ppid=,command=")
+    prozesse = {}
+    for z in tabelle.splitlines():
+        felder = z.split(None, 3)
+        if len(felder) == 4 and felder[0] == str(os.geteuid()):
+            prozesse[int(felder[1])] = (int(felder[2]), felder[3].split())
+    if os.getpid() not in prozesse:
+        raise ValueError("ps unvollständig")
+    return prozesse
+
+
+@contextlib.contextmanager
+def _pg_ordner(pfad):
+    fd = os.open(pfad, _ORDNER_OEFFNEN)
+    try:
+        if os.fstat(fd).st_uid != os.geteuid():
+            raise PermissionError("fremder Ordner")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _pg_beleg(ordner, prozesse, *, alt=False):
+    """Nur der eigene postmaster.pid samt passendem Aufruf von wegwerf_pg.
+    Im Altbestand ohne Sperre zusätzlich laufenden Start und Wächter ausnehmen."""
+    if not _PG_NAME.fullmatch(ordner.name):
+        return None
+    try:
+        with _pg_ordner(ordner), _pg_ordner(ordner / "d") as dfd:
+            fd = os.open("postmaster.pid", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dfd)
+            with os.fdopen(fd, "rb") as datei:
+                st = os.fstat(fd)
+                if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1):
+                    return None
+                zeilen = datei.read(4096).decode("utf-8").splitlines()
+    except UnicodeError:
+        return None
+    except OSError as e:
+        if e.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR, errno.EACCES):
+            raise
+        return None
+    if len(zeilen) < 5 or not all(zeilen[i].isdigit() for i in (0, 2, 3)):
+        return None
+    pid, start, port = int(zeilen[0]), int(zeilen[2]), zeilen[3]
+    # macOS behält -D unter /tmp in postmaster.pid bei, auch wenn /tmp
+    # auf /private/tmp zeigt. Nur die beiden Schreibweisen des eigenen
+    # Datenordners gelten, der Prozessaufruf muss weiterhin genau passen.
+    daten = ordner / "d"
+    if (pid <= 1 or Path(zeilen[1]) not in (daten, daten.resolve())
+            or zeilen[4] != str(ordner)):
+        return None
+    vater, args = prozesse.get(pid, (None, []))
+    if (not args or Path(args[0]).name != "postgres" or
+            args[1:11] != ["-D", str(ordner / "d"), "-p", port, "-k", str(ordner),
+                           "-c", "listen_addresses=", "-c", "fsync=off"]):
+        return None
+    if alt:
+        if vater != 1 or time.time() - start < 90:
+            return None
+        if any(andere != pid and (str(ordner) in cmd or str(ordner / "d") in cmd)
+               for andere, (_, cmd) in prozesse.items()):
+            return None
+    return pid, start, st.st_dev, st.st_ino
+
+
+def _pg_beenden(ordner, prozesse, out, *, alt=False):
+    beleg = _pg_beleg(ordner, prozesse, alt=alt)
+    if not beleg or _pg_beleg(ordner, _pg_prozesse(), alt=alt) != beleg:
+        return
+    try:
+        os.kill(beleg[0], signal.SIGINT)  # PostgreSQL Fast Shutdown
+    except ProcessLookupError:
+        return
+    ende = time.monotonic() + 8
+    while _pg_beleg(ordner, _pg_prozesse(), alt=alt) == beleg:
+        if time.monotonic() >= ende:
+            raise TimeoutError("Testdatenbank läuft weiter")
+        threading.Event().wait(0.05)
+    log(out, "verwaiste Testdatenbank beendet" if alt else "Testdatenbank des Laufs beendet")
+
+
+def _pg_raeumen(lauf, lfd, prozesse, out):
+    """Aufrufer hält die Sperre. Nur identifizierte Cluster entfernen."""
+    for name in os.listdir(lfd):
+        if not _PG_NAME.fullmatch(name):
+            continue
+        ordner = lauf / name
+        try:
+            st = os.stat(name, dir_fd=lfd, follow_symlinks=False)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+                continue
+            _pg_beenden(ordner, prozesse, out)
+            if (ordner / "d" / "postmaster.pid").exists() or any(
+                    str(ordner / "d") in cmd for _, cmd in _pg_prozesse().values()):
+                log(out, "Testdatenbank nicht eindeutig beendet, Ordner bleibt stehen")
+                continue
+            _weg_relativ(lfd, name, st)
+        except FileNotFoundError:  # der eigene Wächter kam zuvor
+            continue
+    if not os.listdir(lfd) and os.path.samestat(os.fstat(lfd), lauf.lstat()):
+        lauf.rmdir()
+
+
+def _pg_vorher(basis, out):
+    prozesse = _pg_prozesse()
+    for lauf in basis.iterdir():
+        if not RUN_RE.fullmatch(lauf.name) or not stat.S_ISDIR(lauf.lstat().st_mode):
+            continue
+        with _pg_ordner(lauf) as lfd:
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue  # dieser Lauf rechnet oder räumt noch auf
+            _pg_raeumen(lauf, lfd, prozesse, out)
+    # Alte Testhelfer haben keinen Laufordner. Kein Durchsuchen fremder /tmp-Verzeichnisse.
+    for vater, cmd in prozesse.values():
+        if vater == 1 and len(cmd) >= 3 and Path(cmd[0]).name == "postgres" and cmd[1] == "-D":
+            ordner = Path(cmd[2]).parent
+            if ordner.parent == _PG_ALT and Path(cmd[2]).name == "d":
+                _pg_beenden(ordner, prozesse, out, alt=True)
+
+
+@contextlib.contextmanager
+def testdatenbanken(run_id, takt, out):
+    if not _pg_aktiv():
+        yield
+        return
+    if not RUN_RE.fullmatch(run_id):
+        raise SystemExit(2)
+    basis = CI / "pg"
+    lauf = basis / run_id
+    fehler = (OSError, ValueError, subprocess.SubprocessError)
+    with contextlib.ExitStack() as stack:
+        try:
+            basis.mkdir(mode=0o700, exist_ok=True)
+            with _pg_ordner(basis) as bfd:
+                # Ordner anlegen und sperren ohne Lücke für einen zweiten Starter.
+                fcntl.flock(bfd, fcntl.LOCK_EX)
+                _pg_vorher(basis, out)
+                if takt and _pg_frei() < 8:
+                    log(out, "studio: kein Platz für Testdatenbanken")
+                    raise SystemExit(RC_VORRANG)  # studio voll, kein Urteil über den Code
+                lauf.mkdir(mode=0o700)
+                lfd = stack.enter_context(_pg_ordner(lauf))
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except fehler as e:
+            log(out, f"Testdatenbanken vor dem Start nicht prüfbar ({type(e).__name__})")
+            raise SystemExit(RC_TESTDATENBANK) from e
+        try:
+            yield
+        finally:
+            # Auch bei Abbruch den Deskriptor bis nach dem Stoppen halten.
+            with abbruch_aufgeschoben():
+                try:
+                    with _pg_ordner(basis) as bfd:
+                        fcntl.flock(bfd, fcntl.LOCK_EX)
+                        _pg_raeumen(lauf, lfd, _pg_prozesse(), out)
+                except fehler as e:
+                    log(out, f"Aufräumen der Testdatenbanken unvollständig ({type(e).__name__})")
+
+
 def vorbereiten(root, workdir, setup, run_tmp, out):
     env = {"HOME": str(HOME), "LANG": "en_US.UTF-8", "CI": "1", "STUDIO_CI": "1",
            "TMPDIR": str(run_tmp), "PATH": BREW_PATH}
+    if _pg_aktiv():
+        env["STUDIO_TEST_PG_DIR"] = str(CI / "pg" / run_tmp.name)
     run_tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
     if setup == "python":
         extra = repo_conf(root).get("TEST_PIP", "").split()
@@ -1557,9 +1755,8 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
     try:
         def warten(halter):
             log(out, f"Arbeitsbereich {root.name} belegt von Lauf {halter}, warte …")
-        with Lock(root.parent / f"{root.name}.lock", run_id, warten):
+        with Lock(root.parent / f"{root.name}.lock", run_id, warten), testdatenbanken(run_id, takt, out):
             if normal and takt_laeuft():              # Takt begann waehrend des Wartens auf den Arbeitsbereich
-                abgewiesen = True
                 log(out, TAKT_GRUND)
                 raise SystemExit(RC_VORRANG)
             platz = "Mac" if mac else ("Kurzplatz" if kurz else f"Platz {slot}/{MAX_SLOTS}")
@@ -1635,6 +1832,7 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
             log(out, f"Ende rc={rc} nach {time.monotonic() - t0:.1f} s")
     except SystemExit as e:
         rc = e.code if isinstance(e.code, int) else 1
+        abgewiesen = rc == RC_VORRANG
         if isinstance(e, Abbruch):
             abgebrochen = True
             if isinstance(e, Verdraengt):

@@ -209,6 +209,32 @@ bleibt lokal. Die Kombination `--kurz --local` ist ungültig.
   Zurück mit `STUDIO_CI_KURZ=0` für neue Aufrufe, für den vollständigen Rückweg beide Programme
   aus der Sicherung herstellen. Zuletzt geprobt im Labor mit `tests/test_kurzlauf_6836.py`.
 
+### Testdatenbanken beenden (#6959)
+
+- Auf studio verwaltet jeder Empfänger nur die eigenen Cluster unter seinem echten Home
+  (`agentos-ci` oder `agentos-release`). `studio-ci` legt `~/ci/pg/<Lauf-ID>` mit 0700 an,
+  sperrt es bis zum Laufende und übergibt den kurzen Pfad als `STUDIO_TEST_PG_DIR` an alle Teile.
+  `cloud-api/backend/tests/wegwerf_pg.py` legt je Cluster darin ein eigenes Verzeichnis an.
+  Der Pfad bleibt kurz genug für die Unix-Sockets. Es ist keine Einrichtung von Hand nötig.
+- Beim Ende, auch bei Abbruch, prüft der Empfänger Prozess, Benutzer, Ordner und
+  `postmaster.pid` vor dem schnellen Herunterfahren mit SIGINT. Vor dem nächsten Start
+  prüft er verwaiste Laufordner, z. B. nach SIGKILL am Empfänger. Eine bestehende Sperre
+  schützt laufende Tests. Ein Postmaster mit Elternprozess 1 allein belegt keinen Abbruch.
+- Für alte Helfer unter `/tmp/agpg…` gilt zusätzlich Elternprozess 1, mindestens 90 Sekunden
+  seit dem Start und kein anderer eigener Prozess mit diesem Ordner als Argument.
+  Ohne eindeutige Zuordnung bleibt der Server unangetastet. Es gibt keinen Wechsel
+  des Benutzers und keine Eingriffe an fremden Datenbanken.
+- Vor der Takt-Suite werden nach dem Aufräumen alle belegten System-V-Segmente aus
+  `ipcs -m` gegen `kern.sysv.shmmni` gezählt. Bei weniger als acht freien Segmenten
+  endet der Lauf vor der Einrichtung mit „studio: kein Platz für Testdatenbanken“
+  und rc 75 (abgewiesen). Die Takt-Suite nutzt dann wie bei vollen Plätzen den
+  Runner und meldet die dort ausgelassenen Postgres- und pwsh-Tests. Eine
+  fehlgeschlagene Messung liefert rc 77 mit eigener Meldung. Die Prüfung ist
+  eine Momentaufnahme. Die Systemgrenzen bleiben unverändert.
+- Prüfen mit `tests/test_testdatenbanken_6959.py` einschließlich Wegwerf-PostgreSQL.
+  Rückweg durch Wiederherstellen des vorigen Empfängers in einer Laufpause.
+  Ohne Vorgabe nutzt der Helfer weiter /tmp. Noch kein Rückweg im Betrieb geprobt.
+
 ### Abbruch und Abriss (#6795, 15.12.2026)
 
 - **Abriss der Verbindung:** Ohne `--detach` hängt ein Lauf am ssh-Kanal (ohne pty, sshd schickt beim Abriss kein
