@@ -55,6 +55,44 @@ TEST_PIP=pytest-asyncio==1.3.0 greenlet
 TEST_WAIT=600
 ```
 
+### Umgebung für jeden Lauf (`TEST_ENV`, #7325)
+
+```ini
+TEST_ENV=CLOUD_API_DATA_DIR=$TMPDIR/daten TEST_ZEITFAKTOR=2
+```
+
+- `studio-test` setzt diese Variablen vor **jedem** Lauf: studio, mac, lokal, aufgeteilt und auch mit `--cmd`.
+  Anlass: Am 17.12. ersetzte ein eigener Befehl (`--cmd`) den `TEST_CMD` der cloud-api samt
+  `CLOUD_API_DATA_DIR`, und die Tests liefen am Kern als `alex` gegen die echte `/var/lib/cloud-api`.
+- Als Wert gehen nur einfache Zeichen und `$TMPDIR`. Ein ungültiger Eintrag bricht ab (nichts wird still
+  verworfen). Namen, die auf `_DIR` enden, werden als Ordner angelegt. Fehlt `TMPDIR`, bricht der Lauf ab.
+- Ohne venv gibt es am Kern nur `python3`. Für `TEST_SETUP=python` legt `studio-test` lokal einen Verweis
+  `python -> python3` vorn in den `PATH` (`~/.cache/studio-test/python-shim`), damit der `TEST_CMD` des Repos
+  auch dort läuft und niemand auf `--cmd` ausweichen muss.
+
+### Datenordner am Kern verdeckt (#7325, Cloud f9241c5e)
+
+- **Warum:** Am 17.12. trafen Tests zweimal das Register der laufenden cloud-api: um 11:09Z mit `--cmd` und um 13:53Z mit
+  `--cmd` auf einem Zweig ohne `TEST_ENV`. Ein Schutz im Zweig greift bei älteren Zweigen nicht.
+- **Wie:** Jeder lokale Lauf unter Linux (Rückfall am Kern, `--local`) startet mit `unshare` in einem eigenen Benutzer-
+  und Einhänge-Namensraum, ohne root.
+  - Jedes Verzeichnis direkt unter `/var/lib`, `/srv` und `/mnt`, in das der Aufrufer schreiben darf, ist dort ein
+    leeres, nur lesbares tmpfs. Dasselbe gilt für `~/.cloud-api-bots`.
+  - Ein zweiter Namensraum sperrt die Einhängungen (`umount` scheitert) und gibt dem Lauf wieder die Kennung des
+    Aufrufers.
+  - Liegt das Repo selbst in einem dieser Ordner, bleibt dieser sichtbar, mit Hinweis.
+  - Die Ausgabe nennt „N Datenordner verdeckt“.
+- **Fail-closed:** Geht das Verdecken nicht, startet der Lauf nicht (rc 97). Einen Schalter zum Abschalten gibt es nicht.
+- **`CLOUD_API_DATA_DIR`:** zeigt immer auf `$TMPDIR/daten` des Laufs, wenn er nicht gesetzt ist, auch auf mac.
+- **Im Namensraum:** Zusatzgruppen erscheinen als `nogroup`, `sudo` geht nicht. Ein Test, der in einen verdeckten Ordner
+  schreiben will, scheitert mit `PermissionError`. Das ist ein Befund für den Test, kein Fehler des Werkzeugs.
+- **Grenzen:** `pytest` direkt ohne studio-test und Läufe als root sind nicht geschützt. Auf studio und mac gibt es kein
+  Verdecken, dort wirkt nur der Datenordner.
+- **Prüfen:** `tests/test_datenordner_schutz_7325.py`. Am Kern:
+  `studio-test --local --cmd "python3 -c 'import os; print(len(os.listdir(\"/var/lib/cloud-api\")))'"` muss 0 zeigen.
+- **Eingespielt am 17.12.2026 14:04:39Z** (`ff12d8b7…`, vorher `9c48df1e…`). Rückweg: Client aus
+  `/root/backups/studio-test/studio-test.vor-7325b-20261217T140439Z`.
+
 ### Aufteilen (große Suiten)
 
 ```ini

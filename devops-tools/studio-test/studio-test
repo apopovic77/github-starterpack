@@ -27,6 +27,8 @@ Konfiguration je Repo in .devops/studio-test.conf (Zeilen KEY=Wert, alles option
     TEST_DIR=backend                     Unterordner, in dem getestet wird (Vorgabe: Repo-Wurzel)
     TEST_SETUP=python|node|none          Abhängigkeiten vorbereiten (Vorgabe: erkannt)
     TEST_CMD=python -m pytest -q -n 8    Befehl (Vorgabe: erkannt); Testargumente hängen dahinter
+    TEST_ENV=NAME=WERT …                 Umgebung für JEDEN Lauf, auch mit --cmd (#7325); als Wert nur einfache
+                                         Zeichen und $TMPDIR; Namen auf _DIR werden als Ordner angelegt
     TEST_KURZ=1                          Kurzlauf auf studio als Vorgabe
     TEST_WAIT=600                        so lange auf einen freien Platz warten, sonst lokal
     TEST_PIP=paket==1.2 …                zusätzliche Testpakete (nur Name[extra] und Version)
@@ -148,6 +150,38 @@ def slug(s):
     return re.sub(r"[^A-Za-z0-9._-]+", "-", s).strip("-.")[:60] or "x"
 
 
+UMGEBUNG_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
+UMGEBUNG_WERT = re.compile(r"^(?:[A-Za-z0-9_./:+,@%=-]|\$TMPDIR)*$")
+
+
+def umgebung_lesen(text: str):
+    """TEST_ENV (#7325): `NAME=WERT ...`, als Wert nur einfache Zeichen und `$TMPDIR`. Ungültiges bricht ab,
+    denn ein still verworfener Eintrag (etwa CLOUD_API_DATA_DIR) ließe Tests gegen echte Daten laufen."""
+    paare = []
+    for teil in text.split():
+        name, gleich, wert = teil.partition("=")
+        if not gleich or not UMGEBUNG_NAME.match(name) or not UMGEBUNG_WERT.match(wert):
+            sys.exit(f"studio-test: TEST_ENV ungültig bei {name or teil!r} (NAME=WERT, als Wert nur einfache Zeichen und $TMPDIR)")
+        paare.append((name, wert))
+    return paare
+
+
+def mit_umgebung(paare, cmd):
+    """Setzt TEST_ENV vor dem Befehl, auf jedem Rechenort und auch bei --cmd (#7325). Ordner (Name endet auf _DIR)
+    werden angelegt. Nutzt ein Wert $TMPDIR, bricht der Lauf ohne TMPDIR ab, statt auf /… zu zeigen."""
+    if not paare:
+        return cmd
+    zeilen = ["set -e"]
+    if any("$TMPDIR" in w for _n, w in paare):
+        zeilen.append(': "${TMPDIR:?studio-test: TMPDIR fehlt, TEST_ENV braucht es}"')
+    for name, wert in paare:
+        zeilen.append(f'export {name}="{wert}"')
+        if name.endswith("_DIR"):
+            zeilen.append(f'mkdir -p "${name}"')
+    zeilen.append('exec "$@"')
+    return ["sh", "-c", "; ".join(zeilen), "studio-test-umgebung"] + cmd
+
+
 def load_conf(root: Path, over=None):
     conf = {}
     p = root / ".devops" / "studio-test.conf"
@@ -179,10 +213,11 @@ def load_conf(root: Path, over=None):
             cmd = "npm test --"
         else:
             sys.exit("studio-test: Testbefehl unbekannt, .devops/studio-test.conf mit TEST_CMD anlegen")
+    cmd_liste = mit_umgebung(umgebung_lesen(conf.get("TEST_ENV", "")), shlex.split(cmd))
     teile = int(conf.get("TEST_TEILE", "1") or 1)
     if not 1 <= teile <= 16:
         sys.exit("studio-test: TEST_TEILE muss 1 bis 16 sein")
-    return {"sub": sub, "setup": setup, "cmd": shlex.split(cmd), "wait": int(conf.get("TEST_WAIT", "600")),
+    return {"sub": sub, "setup": setup, "cmd": cmd_liste, "wait": int(conf.get("TEST_WAIT", "600")),
             "prod_venv": conf.get("TEST_PROD_VENV", ""), "teile": teile,
             "kurz": conf.get("TEST_KURZ") == "1",
             "streng": conf.get("TEST_STRENG", "") == "1",
@@ -417,6 +452,19 @@ def lokale_umgebung(wd: Path, conf, basis):
                 break
     elif conf["setup"] == "node":
         env["PATH"] = f"{wd / 'node_modules' / '.bin'}:" + env["PATH"]
+    if conf["setup"] == "python" and not shutil.which("python", path=env["PATH"]):
+        # #7325: Am Kern gibt es ohne venv nur python3. Ein TEST_CMD mit `exec python` (cloud-api) scheiterte dann,
+        # und wer auf --cmd auswich, verlor dessen Umgebung. Ein Verweis python -> python3 vorn im PATH hilft beidem.
+        p3 = shutil.which("python3", path=env["PATH"])
+        if p3:
+            shim = Path.home() / ".cache" / "studio-test" / "python-shim"
+            shim.mkdir(parents=True, exist_ok=True)
+            link = shim / "python"
+            if not link.is_symlink() or os.readlink(link) != p3:
+                neu = shim / f".python.{os.getpid()}"
+                os.symlink(p3, neu)
+                os.replace(neu, link)
+            env["PATH"] = f"{shim}:" + env["PATH"]
     return env
 
 
@@ -459,12 +507,12 @@ def run_local_mac(root: Path, conf, extra, timeout):
     tmp = tempfile.mkdtemp(prefix="studio-test-lokal-")
     try:
         if tbin:
-            rc = subprocess.run(full, cwd=wd, env={**env, "TMPDIR": tmp}).returncode
+            rc = subprocess.run(full, cwd=wd, env=mit_datenordner({**env, "TMPDIR": tmp}, tmp)).returncode
         else:
             # Ohne timeout-Programm laeuft die Wartezeit von agentos-schwer mit; die Grenze ist dann Testlimit plus
             # hoechste Wartezeit, sonst kaeme rc 124 statt 75 (N3).
             grenze = timeout + (LOKAL_WARTEN_MIN * 60 if pre else 0)
-            p = subprocess.Popen(full, cwd=wd, env={**env, "TMPDIR": tmp}, start_new_session=True)
+            p = subprocess.Popen(full, cwd=wd, env=mit_datenordner({**env, "TMPDIR": tmp}, tmp), start_new_session=True)
             try:
                 rc = p.wait(timeout=grenze)
             except subprocess.TimeoutExpired:
@@ -542,6 +590,67 @@ def run_local(root: Path, conf, extra, timeout):
         os.close(platz)
 
 
+# #7325 (Cloud f9241c5e): Lokale Laeufe am Kern sehen die echten Datenordner der Dienste nicht, unabhaengig von Zweig,
+# Befehl und Sprache. Zweimal am 17.12. trafen Tests mit --cmd (alter Zweig ohne TEST_ENV) das Register der cloud-api.
+SCHUTZ_WURZELN = ("/var/lib", "/srv", "/mnt")
+SCHUTZ_EXTRA = ("~/.cloud-api-bots",)
+SCHUTZ_RC = 97
+_SCHUTZ_SKRIPT = (
+    'u=$1; g=$2; shift 2; '
+    'while [ "$1" != -- ]; do mount -t tmpfs -o size=4k,mode=0555 studio-test-schutz "$1" || exit ' + str(SCHUTZ_RC)
+    + '; shift; done; shift; '
+    # Zweiter Namensraum: die Einhaengungen von oben sind dort gesperrt (nicht aushaengbar), der Lauf hat wieder die
+    # Kennung des Aufrufers.
+    'exec unshare --user --map-user="$u" --map-group="$g" --mount -- "$@"')
+
+
+def schutz_ordner(root: Path, wurzeln=None, extra=None):
+    """Datenordner, die dieser Lauf beschreiben koennte: jedes Verzeichnis direkt unter den Wurzeln, in das der Aufrufer
+    schreiben darf, dazu die Agenten-Homes. Ohne Verweise; ohne den Ordner, in dem das Repo selbst liegt."""
+    wurzeln = SCHUTZ_WURZELN if wurzeln is None else wurzeln
+    extra = SCHUTZ_EXTRA if extra is None else extra
+    kandidaten = []
+    for w in wurzeln:
+        try:
+            kinder = sorted(Path(w).iterdir())
+        except OSError:
+            continue
+        kandidaten += kinder
+    kandidaten += [Path(os.path.expanduser(e)) for e in extra]
+    r = root.resolve()
+    aus = []
+    for p in kandidaten:
+        try:
+            if p.is_symlink() or not p.is_dir() or not os.access(p, os.W_OK):
+                continue
+        except OSError:
+            continue
+        if r == p.resolve() or p.resolve() in r.parents:
+            say(f"Datenordner {p} bleibt sichtbar, das Repo liegt darin")
+            continue
+        aus.append(p)
+    return aus
+
+
+def abschotten(cmd, ordner):
+    """cmd in eigenem Benutzer- und Einhaenge-Namensraum: jeder Ordner aus `ordner` ist dort ein leeres, nur lesbares
+    tmpfs. Ohne root (unshare). Scheitert das Einhaengen, endet der Lauf mit SCHUTZ_RC, bevor cmd startet."""
+    if not ordner:
+        return list(cmd)
+    return (["unshare", "--user", "--map-root-user", "--mount", "--propagation", "private", "--",
+             "sh", "-c", _SCHUTZ_SKRIPT, "studio-test-schutz", str(os.getuid()), str(os.getgid())]
+            + [str(o) for o in ordner] + ["--"] + list(cmd))
+
+
+def mit_datenordner(env, tmp: str):
+    """CLOUD_API_DATA_DIR auf einen leeren Ordner des Laufs, wenn nicht gesetzt (auch ohne TEST_ENV im Zweig)."""
+    if env.get("CLOUD_API_DATA_DIR"):
+        return env
+    d = Path(tmp) / "daten"
+    d.mkdir(exist_ok=True)
+    return {**env, "CLOUD_API_DATA_DIR": str(d)}
+
+
 def _run_local_linux(root: Path, conf, extra, timeout, platz):
     wd = root / conf["sub"]
     cmd = conf["cmd"] + extra
@@ -556,14 +665,21 @@ def _run_local_linux(root: Path, conf, extra, timeout, platz):
     if not pre:
         say("systemd-run --user nicht verfügbar, nur nice/ionice")
     # #6589: -k wie auf mac (#6575), damit ein Lauf, der TERM ignoriert, seinen Platz nicht dauerhaft haelt.
-    full = pre + ["nice", "-n", "15", "ionice", "-c3", "timeout", "-k", str(KILL_NACH_S), str(timeout)] + cmd
+    innen = ["nice", "-n", "15", "ionice", "-c3", "timeout", "-k", str(KILL_NACH_S), str(timeout)] + cmd
     env = lokale_umgebung(wd, conf, penv)
-    full = python3_falls_noetig(full, cmd, env)
+    innen = python3_falls_noetig(innen, cmd, env)
+    ordner = schutz_ordner(root)
+    if ordner and subprocess.run(abschotten(["true"], ordner), capture_output=True).returncode != 0:
+        say("Datenordner lassen sich nicht abschotten (unshare), Lauf nicht gestartet (#7325)")
+        return SCHUTZ_RC
+    say(f"{len(ordner)} Datenordner verdeckt (#7325)")
+    full = pre + abschotten(innen, ordner)
     if conf["teile"] <= 1:
         # Eigenes TMPDIR je Lauf wie unter macOS und im aufgeteilten Zweig (#5396): Agenten-Panes haben oft keins,
         # und TEST_CMD mancher Repos baut darauf (cloud-api: "$TMPDIR/daten", sonst "/daten"). Danach wieder weg.
         with tempfile.TemporaryDirectory(prefix="studio-test-lokal-") as tmp:
-            return subprocess.run(full, cwd=wd, env={**env, "TMPDIR": tmp}, pass_fds=(platz,)).returncode
+            return subprocess.run(full, cwd=wd, env=mit_datenordner({**env, "TMPDIR": tmp}, tmp),
+                                  pass_fds=(platz,)).returncode
     # Aufgeteilt: je Teil ein Prozess mit eigenem TMPDIR, die Drosselung gilt für alle zusammen nicht,
     # deshalb je Teil ein eigener Scope mit anteiliger Quote.
     parts = split_files(wd, conf["dateien"], conf["teile"], conf["ohne"])
@@ -577,7 +693,8 @@ def _run_local_linux(root: Path, conf, extra, timeout, platz):
             td = Path(tmp) / f"teil{k}"
             td.mkdir()
             logp = td.with_suffix(".log")
-            procs.append((k, subprocess.Popen(full + files, cwd=wd, env={**env, "TMPDIR": str(td), "STUDIO_TEIL": str(k)},
+            procs.append((k, subprocess.Popen(full + files, cwd=wd,
+                                              env=mit_datenordner({**env, "TMPDIR": str(td), "STUDIO_TEIL": str(k)}, str(td)),
                                               stdout=open(logp, "wb"), stderr=subprocess.STDOUT, pass_fds=(platz,)),
                           logp, len(files)))
         say(f"{len(parts)} Teile gestartet")
@@ -643,7 +760,6 @@ def main():
     detach = local = dry = False
     halten = 0
     studio_timeout = 1800
-    cmd_override = None
     over = {}
     it = iter(argv)
     for a in it:
@@ -660,8 +776,7 @@ def main():
         elif a == "--timeout":
             studio_timeout = min(int(next(it)), 2700)
         elif a == "--cmd":
-            cmd_override = next(it)
-            over["TEST_CMD"] = cmd_override
+            over["TEST_CMD"] = next(it)  # geht durch load_conf, damit TEST_ENV auch hier gilt (#7325)
         elif a == "--dir":
             over["TEST_DIR"] = next(it)
         elif a == "--setup":
@@ -687,8 +802,6 @@ def main():
     if kurz:
         studio_timeout = min(studio_timeout, 300)
         conf["teile"] = min(conf["teile"], 4)
-    if cmd_override:
-        conf["cmd"] = shlex.split(cmd_override)
     ws = slug(f"{agent_name()}-{root.name}")
     if kurz:
         ws = "kurz-" + ws  # unabhängiger Abgleich auch beim normalen Lauf desselben Agenten
