@@ -92,6 +92,10 @@ TEST_ENV=CLOUD_API_DATA_DIR=$TMPDIR/daten TEST_ZEITFAKTOR=2
   `studio-test --local --cmd "python3 -c 'import os; print(len(os.listdir(\"/var/lib/cloud-api\")))'"` muss 0 zeigen.
 - **Eingespielt am 17.12.2026 14:04:39Z** (`ff12d8b7…`, vorher `9c48df1e…`). Rückweg: Client aus
   `/root/backups/studio-test/studio-test.vor-7325b-20261217T140439Z`.
+- **Einspielen am Kern nur aus `dev`** (oder einem Zweig, der darauf aufbaut). Ein älterer Zweig bringt den Client ohne
+  diesen Schutz zurück. Danach prüfen, dass er wirkt: In einem Repo ergibt
+  `studio-test --local --cmd "python3 -c 'import os; print(len(os.listdir(\"/var/lib/cloud-api\")))'"` die Zahl 0, und die
+  Ausgabe nennt „N Datenordner verdeckt“. Zeigt sie eine andere Zahl, den alten Client aus der Sicherung zurückspielen.
 
 ### Aufteilen (große Suiten)
 
