@@ -128,3 +128,34 @@ def test_lokaler_lauf_startet_nicht_ohne_schutz(baum, tmp_path, monkeypatch):
     conf = {"sub": "", "setup": "none", "cmd": ["sh", "-c", f'touch "{merk}"'], "teile": 1}
     assert st.run_local(wd, conf, [], 60) == st.SCHUTZ_RC
     assert not merk.exists()
+
+
+def test_venv_verweis_in_datenordner_haelt_ihn_sichtbar(baum, tmp_path):
+    """Worktrees verweisen mit .venv oft auf eine venv anderswo. Liegt sie in einem Datenordner, bleibt er sichtbar,
+    sonst fiele Python im Lauf auf das System zurück (ModuleNotFoundError)."""
+    w, _ = baum
+    if os.getuid() == 0:
+        pytest.skip("als root ist alles beschreibbar")
+    venv = w / "dienst-a" / "venvs" / "x"
+    (venv / "bin").mkdir(parents=True)
+    repo = tmp_path / "wt"
+    (repo / "backend").mkdir(parents=True)
+    (repo / "backend" / ".venv").symlink_to(venv, target_is_directory=True)
+    namen = [p.name for p in st.schutz_ordner(repo, wurzeln=(str(w),), extra=(), arbeitsordner=repo / "backend")]
+    assert "dienst-a" not in namen and "mit-repo" in namen
+    namen = [p.name for p in st.schutz_ordner(repo, wurzeln=(str(w),), extra=())]   # ohne Arbeitsordner: verdeckt
+    assert "dienst-a" in namen
+
+
+@linux_ns
+def test_hinweis_ohne_venv(baum, tmp_path, monkeypatch, capsys):
+    w, _ = baum
+    monkeypatch.setattr(st.sys, "platform", "linux")
+    monkeypatch.setattr(st, "PLATZ_DIR", tmp_path / "plaetze")
+    monkeypatch.setattr(st, "SCHUTZ_WURZELN", (str(w),))
+    monkeypatch.setattr(st, "SCHUTZ_EXTRA", ())
+    wd = tmp_path / "repo"
+    wd.mkdir()
+    conf = {"sub": "", "setup": "python", "cmd": ["true"], "teile": 1}
+    assert st.run_local(wd, conf, [], 60) == 0
+    assert "kein venv im Repo" in capsys.readouterr().err

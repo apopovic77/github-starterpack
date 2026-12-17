@@ -604,7 +604,7 @@ _SCHUTZ_SKRIPT = (
     'exec unshare --user --map-user="$u" --map-group="$g" --mount -- "$@"')
 
 
-def schutz_ordner(root: Path, wurzeln=None, extra=None):
+def schutz_ordner(root: Path, wurzeln=None, extra=None, arbeitsordner=None):
     """Datenordner, die dieser Lauf beschreiben koennte: jedes Verzeichnis direkt unter den Wurzeln, in das der Aufrufer
     schreiben darf, dazu die Agenten-Homes. Ohne Verweise; ohne den Ordner, in dem das Repo selbst liegt."""
     wurzeln = SCHUTZ_WURZELN if wurzeln is None else wurzeln
@@ -617,16 +617,27 @@ def schutz_ordner(root: Path, wurzeln=None, extra=None):
             continue
         kandidaten += kinder
     kandidaten += [Path(os.path.expanduser(e)) for e in extra]
-    r = root.resolve()
+    # Sichtbar bleiben muss, was der Lauf selbst braucht: das Repo und die Ziele seiner Verweise auf venv und
+    # node_modules (in Worktrees oft Symlinks, etwa ins Agenten-Home; sonst faellt Python auf das System zurueck).
+    sichtbar = [("Repo", root.resolve())]
+    for sub in {root, arbeitsordner or root}:
+        for v in (".venv", "venv", "node_modules"):
+            try:
+                if (sub / v).exists():
+                    sichtbar.append((v, (sub / v).resolve()))
+            except OSError:
+                pass
     aus = []
     for p in kandidaten:
         try:
             if p.is_symlink() or not p.is_dir() or not os.access(p, os.W_OK):
                 continue
+            pr = p.resolve()
         except OSError:
             continue
-        if r == p.resolve() or p.resolve() in r.parents:
-            say(f"Datenordner {p} bleibt sichtbar, das Repo liegt darin")
+        grund = next((was for was, s in sichtbar if s == pr or pr in s.parents), None)
+        if grund:
+            say(f"Datenordner {p} bleibt sichtbar, {grund} liegt darin")
             continue
         aus.append(p)
     return aus
@@ -668,7 +679,11 @@ def _run_local_linux(root: Path, conf, extra, timeout, platz):
     innen = ["nice", "-n", "15", "ionice", "-c3", "timeout", "-k", str(KILL_NACH_S), str(timeout)] + cmd
     env = lokale_umgebung(wd, conf, penv)
     innen = python3_falls_noetig(innen, cmd, env)
-    ordner = schutz_ordner(root)
+    if conf["setup"] == "python" and not env.get("VIRTUAL_ENV"):
+        # AuthAPI 6f9dfc78: Ohne venv im Repo rechnet der Rueckfall mit dem System-Python, die Pakete der Produktion
+        # fehlen dann (ModuleNotFoundError erst beim Import). Das soll vorne stehen, nicht erst in acht Teilen.
+        say("kein venv im Repo (.venv/venv): lokal mit dem System-Python, Pakete wie in Produktion gibt es hier nicht")
+    ordner = schutz_ordner(root, arbeitsordner=wd)
     if ordner and subprocess.run(abschotten(["true"], ordner), capture_output=True).returncode != 0:
         say("Datenordner lassen sich nicht abschotten (unshare), Lauf nicht gestartet (#7325)")
         return SCHUTZ_RC
