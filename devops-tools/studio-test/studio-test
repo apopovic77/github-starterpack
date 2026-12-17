@@ -507,12 +507,12 @@ def run_local_mac(root: Path, conf, extra, timeout):
     tmp = tempfile.mkdtemp(prefix="studio-test-lokal-")
     try:
         if tbin:
-            rc = subprocess.run(full, cwd=wd, env={**env, "TMPDIR": tmp}).returncode
+            rc = subprocess.run(full, cwd=wd, env=mit_datenordner({**env, "TMPDIR": tmp}, tmp)).returncode
         else:
             # Ohne timeout-Programm laeuft die Wartezeit von agentos-schwer mit; die Grenze ist dann Testlimit plus
             # hoechste Wartezeit, sonst kaeme rc 124 statt 75 (N3).
             grenze = timeout + (LOKAL_WARTEN_MIN * 60 if pre else 0)
-            p = subprocess.Popen(full, cwd=wd, env={**env, "TMPDIR": tmp}, start_new_session=True)
+            p = subprocess.Popen(full, cwd=wd, env=mit_datenordner({**env, "TMPDIR": tmp}, tmp), start_new_session=True)
             try:
                 rc = p.wait(timeout=grenze)
             except subprocess.TimeoutExpired:
@@ -590,6 +590,67 @@ def run_local(root: Path, conf, extra, timeout):
         os.close(platz)
 
 
+# #7325 (Cloud f9241c5e): Lokale Laeufe am Kern sehen die echten Datenordner der Dienste nicht, unabhaengig von Zweig,
+# Befehl und Sprache. Zweimal am 17.12. trafen Tests mit --cmd (alter Zweig ohne TEST_ENV) das Register der cloud-api.
+SCHUTZ_WURZELN = ("/var/lib", "/srv", "/mnt")
+SCHUTZ_EXTRA = ("~/.cloud-api-bots",)
+SCHUTZ_RC = 97
+_SCHUTZ_SKRIPT = (
+    'u=$1; g=$2; shift 2; '
+    'while [ "$1" != -- ]; do mount -t tmpfs -o size=4k,mode=0555 studio-test-schutz "$1" || exit ' + str(SCHUTZ_RC)
+    + '; shift; done; shift; '
+    # Zweiter Namensraum: die Einhaengungen von oben sind dort gesperrt (nicht aushaengbar), der Lauf hat wieder die
+    # Kennung des Aufrufers.
+    'exec unshare --user --map-user="$u" --map-group="$g" --mount -- "$@"')
+
+
+def schutz_ordner(root: Path, wurzeln=None, extra=None):
+    """Datenordner, die dieser Lauf beschreiben koennte: jedes Verzeichnis direkt unter den Wurzeln, in das der Aufrufer
+    schreiben darf, dazu die Agenten-Homes. Ohne Verweise; ohne den Ordner, in dem das Repo selbst liegt."""
+    wurzeln = SCHUTZ_WURZELN if wurzeln is None else wurzeln
+    extra = SCHUTZ_EXTRA if extra is None else extra
+    kandidaten = []
+    for w in wurzeln:
+        try:
+            kinder = sorted(Path(w).iterdir())
+        except OSError:
+            continue
+        kandidaten += kinder
+    kandidaten += [Path(os.path.expanduser(e)) for e in extra]
+    r = root.resolve()
+    aus = []
+    for p in kandidaten:
+        try:
+            if p.is_symlink() or not p.is_dir() or not os.access(p, os.W_OK):
+                continue
+        except OSError:
+            continue
+        if r == p.resolve() or p.resolve() in r.parents:
+            say(f"Datenordner {p} bleibt sichtbar, das Repo liegt darin")
+            continue
+        aus.append(p)
+    return aus
+
+
+def abschotten(cmd, ordner):
+    """cmd in eigenem Benutzer- und Einhaenge-Namensraum: jeder Ordner aus `ordner` ist dort ein leeres, nur lesbares
+    tmpfs. Ohne root (unshare). Scheitert das Einhaengen, endet der Lauf mit SCHUTZ_RC, bevor cmd startet."""
+    if not ordner:
+        return list(cmd)
+    return (["unshare", "--user", "--map-root-user", "--mount", "--propagation", "private", "--",
+             "sh", "-c", _SCHUTZ_SKRIPT, "studio-test-schutz", str(os.getuid()), str(os.getgid())]
+            + [str(o) for o in ordner] + ["--"] + list(cmd))
+
+
+def mit_datenordner(env, tmp: str):
+    """CLOUD_API_DATA_DIR auf einen leeren Ordner des Laufs, wenn nicht gesetzt (auch ohne TEST_ENV im Zweig)."""
+    if env.get("CLOUD_API_DATA_DIR"):
+        return env
+    d = Path(tmp) / "daten"
+    d.mkdir(exist_ok=True)
+    return {**env, "CLOUD_API_DATA_DIR": str(d)}
+
+
 def _run_local_linux(root: Path, conf, extra, timeout, platz):
     wd = root / conf["sub"]
     cmd = conf["cmd"] + extra
@@ -604,14 +665,21 @@ def _run_local_linux(root: Path, conf, extra, timeout, platz):
     if not pre:
         say("systemd-run --user nicht verfügbar, nur nice/ionice")
     # #6589: -k wie auf mac (#6575), damit ein Lauf, der TERM ignoriert, seinen Platz nicht dauerhaft haelt.
-    full = pre + ["nice", "-n", "15", "ionice", "-c3", "timeout", "-k", str(KILL_NACH_S), str(timeout)] + cmd
+    innen = ["nice", "-n", "15", "ionice", "-c3", "timeout", "-k", str(KILL_NACH_S), str(timeout)] + cmd
     env = lokale_umgebung(wd, conf, penv)
-    full = python3_falls_noetig(full, cmd, env)
+    innen = python3_falls_noetig(innen, cmd, env)
+    ordner = schutz_ordner(root)
+    if ordner and subprocess.run(abschotten(["true"], ordner), capture_output=True).returncode != 0:
+        say("Datenordner lassen sich nicht abschotten (unshare), Lauf nicht gestartet (#7325)")
+        return SCHUTZ_RC
+    say(f"{len(ordner)} Datenordner verdeckt (#7325)")
+    full = pre + abschotten(innen, ordner)
     if conf["teile"] <= 1:
         # Eigenes TMPDIR je Lauf wie unter macOS und im aufgeteilten Zweig (#5396): Agenten-Panes haben oft keins,
         # und TEST_CMD mancher Repos baut darauf (cloud-api: "$TMPDIR/daten", sonst "/daten"). Danach wieder weg.
         with tempfile.TemporaryDirectory(prefix="studio-test-lokal-") as tmp:
-            return subprocess.run(full, cwd=wd, env={**env, "TMPDIR": tmp}, pass_fds=(platz,)).returncode
+            return subprocess.run(full, cwd=wd, env=mit_datenordner({**env, "TMPDIR": tmp}, tmp),
+                                  pass_fds=(platz,)).returncode
     # Aufgeteilt: je Teil ein Prozess mit eigenem TMPDIR, die Drosselung gilt für alle zusammen nicht,
     # deshalb je Teil ein eigener Scope mit anteiliger Quote.
     parts = split_files(wd, conf["dateien"], conf["teile"], conf["ohne"])
@@ -625,7 +693,8 @@ def _run_local_linux(root: Path, conf, extra, timeout, platz):
             td = Path(tmp) / f"teil{k}"
             td.mkdir()
             logp = td.with_suffix(".log")
-            procs.append((k, subprocess.Popen(full + files, cwd=wd, env={**env, "TMPDIR": str(td), "STUDIO_TEIL": str(k)},
+            procs.append((k, subprocess.Popen(full + files, cwd=wd,
+                                              env=mit_datenordner({**env, "TMPDIR": str(td), "STUDIO_TEIL": str(k)}, str(td)),
                                               stdout=open(logp, "wb"), stderr=subprocess.STDOUT, pass_fds=(platz,)),
                           logp, len(files)))
         say(f"{len(parts)} Teile gestartet")
