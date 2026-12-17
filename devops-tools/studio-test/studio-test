@@ -27,6 +27,8 @@ Konfiguration je Repo in .devops/studio-test.conf (Zeilen KEY=Wert, alles option
     TEST_DIR=backend                     Unterordner, in dem getestet wird (Vorgabe: Repo-Wurzel)
     TEST_SETUP=python|node|none          Abhängigkeiten vorbereiten (Vorgabe: erkannt)
     TEST_CMD=python -m pytest -q -n 8    Befehl (Vorgabe: erkannt); Testargumente hängen dahinter
+    TEST_ENV=NAME=WERT …                 Umgebung für JEDEN Lauf, auch mit --cmd (#7325); als Wert nur einfache
+                                         Zeichen und $TMPDIR; Namen auf _DIR werden als Ordner angelegt
     TEST_KURZ=1                          Kurzlauf auf studio als Vorgabe
     TEST_WAIT=600                        so lange auf einen freien Platz warten, sonst lokal
     TEST_PIP=paket==1.2 …                zusätzliche Testpakete (nur Name[extra] und Version)
@@ -148,6 +150,38 @@ def slug(s):
     return re.sub(r"[^A-Za-z0-9._-]+", "-", s).strip("-.")[:60] or "x"
 
 
+UMGEBUNG_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
+UMGEBUNG_WERT = re.compile(r"^(?:[A-Za-z0-9_./:+,@%=-]|\$TMPDIR)*$")
+
+
+def umgebung_lesen(text: str):
+    """TEST_ENV (#7325): `NAME=WERT ...`, als Wert nur einfache Zeichen und `$TMPDIR`. Ungültiges bricht ab,
+    denn ein still verworfener Eintrag (etwa CLOUD_API_DATA_DIR) ließe Tests gegen echte Daten laufen."""
+    paare = []
+    for teil in text.split():
+        name, gleich, wert = teil.partition("=")
+        if not gleich or not UMGEBUNG_NAME.match(name) or not UMGEBUNG_WERT.match(wert):
+            sys.exit(f"studio-test: TEST_ENV ungültig bei {name or teil!r} (NAME=WERT, als Wert nur einfache Zeichen und $TMPDIR)")
+        paare.append((name, wert))
+    return paare
+
+
+def mit_umgebung(paare, cmd):
+    """Setzt TEST_ENV vor dem Befehl, auf jedem Rechenort und auch bei --cmd (#7325). Ordner (Name endet auf _DIR)
+    werden angelegt. Nutzt ein Wert $TMPDIR, bricht der Lauf ohne TMPDIR ab, statt auf /… zu zeigen."""
+    if not paare:
+        return cmd
+    zeilen = ["set -e"]
+    if any("$TMPDIR" in w for _n, w in paare):
+        zeilen.append(': "${TMPDIR:?studio-test: TMPDIR fehlt, TEST_ENV braucht es}"')
+    for name, wert in paare:
+        zeilen.append(f'export {name}="{wert}"')
+        if name.endswith("_DIR"):
+            zeilen.append(f'mkdir -p "${name}"')
+    zeilen.append('exec "$@"')
+    return ["sh", "-c", "; ".join(zeilen), "studio-test-umgebung"] + cmd
+
+
 def load_conf(root: Path, over=None):
     conf = {}
     p = root / ".devops" / "studio-test.conf"
@@ -179,10 +213,11 @@ def load_conf(root: Path, over=None):
             cmd = "npm test --"
         else:
             sys.exit("studio-test: Testbefehl unbekannt, .devops/studio-test.conf mit TEST_CMD anlegen")
+    cmd_liste = mit_umgebung(umgebung_lesen(conf.get("TEST_ENV", "")), shlex.split(cmd))
     teile = int(conf.get("TEST_TEILE", "1") or 1)
     if not 1 <= teile <= 16:
         sys.exit("studio-test: TEST_TEILE muss 1 bis 16 sein")
-    return {"sub": sub, "setup": setup, "cmd": shlex.split(cmd), "wait": int(conf.get("TEST_WAIT", "600")),
+    return {"sub": sub, "setup": setup, "cmd": cmd_liste, "wait": int(conf.get("TEST_WAIT", "600")),
             "prod_venv": conf.get("TEST_PROD_VENV", ""), "teile": teile,
             "kurz": conf.get("TEST_KURZ") == "1",
             "streng": conf.get("TEST_STRENG", "") == "1",
@@ -417,6 +452,19 @@ def lokale_umgebung(wd: Path, conf, basis):
                 break
     elif conf["setup"] == "node":
         env["PATH"] = f"{wd / 'node_modules' / '.bin'}:" + env["PATH"]
+    if conf["setup"] == "python" and not shutil.which("python", path=env["PATH"]):
+        # #7325: Am Kern gibt es ohne venv nur python3. Ein TEST_CMD mit `exec python` (cloud-api) scheiterte dann,
+        # und wer auf --cmd auswich, verlor dessen Umgebung. Ein Verweis python -> python3 vorn im PATH hilft beidem.
+        p3 = shutil.which("python3", path=env["PATH"])
+        if p3:
+            shim = Path.home() / ".cache" / "studio-test" / "python-shim"
+            shim.mkdir(parents=True, exist_ok=True)
+            link = shim / "python"
+            if not link.is_symlink() or os.readlink(link) != p3:
+                neu = shim / f".python.{os.getpid()}"
+                os.symlink(p3, neu)
+                os.replace(neu, link)
+            env["PATH"] = f"{shim}:" + env["PATH"]
     return env
 
 
@@ -643,7 +691,6 @@ def main():
     detach = local = dry = False
     halten = 0
     studio_timeout = 1800
-    cmd_override = None
     over = {}
     it = iter(argv)
     for a in it:
@@ -660,8 +707,7 @@ def main():
         elif a == "--timeout":
             studio_timeout = min(int(next(it)), 2700)
         elif a == "--cmd":
-            cmd_override = next(it)
-            over["TEST_CMD"] = cmd_override
+            over["TEST_CMD"] = next(it)  # geht durch load_conf, damit TEST_ENV auch hier gilt (#7325)
         elif a == "--dir":
             over["TEST_DIR"] = next(it)
         elif a == "--setup":
@@ -687,8 +733,6 @@ def main():
     if kurz:
         studio_timeout = min(studio_timeout, 300)
         conf["teile"] = min(conf["teile"], 4)
-    if cmd_override:
-        conf["cmd"] = shlex.split(cmd_override)
     ws = slug(f"{agent_name()}-{root.name}")
     if kurz:
         ws = "kurz-" + ws  # unabhängiger Abgleich auch beim normalen Lauf desselben Agenten

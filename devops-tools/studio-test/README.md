@@ -55,6 +55,21 @@ TEST_PIP=pytest-asyncio==1.3.0 greenlet
 TEST_WAIT=600
 ```
 
+### Umgebung für jeden Lauf (`TEST_ENV`, #7325)
+
+```ini
+TEST_ENV=CLOUD_API_DATA_DIR=$TMPDIR/daten TEST_ZEITFAKTOR=2
+```
+
+- `studio-test` setzt diese Variablen vor **jedem** Lauf: studio, mac, lokal, aufgeteilt und auch mit `--cmd`.
+  Anlass: Am 17.12. ersetzte ein eigener Befehl (`--cmd`) den `TEST_CMD` der cloud-api samt
+  `CLOUD_API_DATA_DIR`, und die Tests liefen am Kern als `alex` gegen die echte `/var/lib/cloud-api`.
+- Als Wert gehen nur einfache Zeichen und `$TMPDIR`. Ein ungültiger Eintrag bricht ab (nichts wird still
+  verworfen). Namen, die auf `_DIR` enden, werden als Ordner angelegt. Fehlt `TMPDIR`, bricht der Lauf ab.
+- Ohne venv gibt es am Kern nur `python3`. Für `TEST_SETUP=python` legt `studio-test` lokal einen Verweis
+  `python -> python3` vorn in den `PATH` (`~/.cache/studio-test/python-shim`), damit der `TEST_CMD` des Repos
+  auch dort läuft und niemand auf `--cmd` ausweichen muss.
+
 ### Aufteilen (große Suiten)
 
 ```ini
