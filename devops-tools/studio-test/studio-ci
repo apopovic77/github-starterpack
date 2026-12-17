@@ -69,6 +69,7 @@ KURZ_TEILE = 4
 # Entwicklungslauf prueft sie mit einer exklusiven Probe: Ist sie gehalten, startet er nicht (rc 75), und der Client
 # rechnet wie bei vollen Plaetzen auf arkserver. Laufende lange Tests weichen mit rc 76. Halten kann ein
 # Entwicklungslauf die Takt-Suite nicht: Sie nimmt die geteilte Sperre ohne zu warten und laeuft auch ohne sie.
+VORRANG_WARTEN_S = 5.0
 VORRANG_DATEI = Path(os.environ.get("STUDIO_CI_VORRANG", "/Users/Shared/agentos-ci/takt.lock"))
 RC_VORRANG = 75
 RC_VERDRAENGT = 76
@@ -94,6 +95,13 @@ RUN_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
 REL_RE = re.compile(r"^(?!/)(?!.*\.\.)[A-Za-z0-9._/-]{0,200}$")
 GLOB_RE = re.compile(r"^(?!/)(?!.*\.\.)[A-Za-z0-9._/*?\[\]-]{1,200}$")
 TEILE_RE = re.compile(r"^teile=([1-9]|1[0-6])$")
+# #6989 (Cloud-release, 16.12.2026): Die Takt-Suite hing rund 30 min an einer ssh-Verbindung, ein Netzaussetzer von einer
+# Minute kostete den ganzen Lauf. Losgeloest (--detach) ueberlebt er das, hielte nach einem abgebrochenen Takt aber Platz und
+# Vorrang bis zum Zeitlimit. Mit halten=S lebt er deshalb nur, solange jemand nach ihm fragt (status oder log).
+HALTEN_RE = re.compile(r"^halten=([1-9][0-9]{0,3})$")
+HALTEN_VON, HALTEN_BIS = 60, 1800
+HALTEN_ANFANG_S = 90                          # bis zur ersten Nachfrage: kam die Lauf-ID nie an, fragt niemand
+HALTEN_INTERVALL = 5.0
 PY_CANDIDATES = ["/opt/homebrew/bin/python3.13", "/opt/homebrew/bin/python3", "/usr/bin/python3"]
 RSYNC_CANDIDATES = ["/opt/homebrew/bin/rsync", "/usr/bin/rsync"]
 # #4758 (Cloud ae955d7c, 02.12.2026): Am 02.12. hing auf studio das Dateisystem rechnerweit (auch mount, top,
@@ -978,6 +986,58 @@ class AbrissWaechter:
                 return
 
 
+def _halten_marke(run_id: str) -> Path:
+    return RUNS / f"{run_id}.halten"
+
+
+def nachgefragt(run_id: str) -> None:
+    """Jemand fragt nach dem Lauf (status, log): seine Frist beginnt neu. Ohne Marke (Lauf ohne `halten`, schon zu Ende) nichts."""
+    try:
+        os.utime(_halten_marke(run_id))
+    except FileNotFoundError:
+        pass
+
+
+def nicht_mehr_gefragt(out) -> None:
+    """Niemand fragt mehr nach einem Lauf mit `halten`: beenden wie beim Abriss, das Lauf-Log bleibt lesbar."""
+    _ABBRUCH["grund"] = _ABBRUCH["grund"] or "keine Nachfrage"
+    log(out, "niemand fragt mehr nach diesem Lauf, er wird beendet (#6989)")
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+class NachfrageWaechter:
+    """Ruft `beim_ende` einmal, wenn die Marke laenger als `frist` s nicht beruehrt wurde; vor der ersten Nachfrage gilt `anfang`.
+    Eine verschwundene Marke zaehlt wie eine abgelaufene."""
+
+    def __init__(self, marke: Path, frist: float, beim_ende):
+        self.marke, self.frist, self.anfang, self.beim_ende = marke, frist, min(HALTEN_ANFANG_S, frist), beim_ende
+        marke.write_text("")
+        self._beginn = marke.stat().st_mtime_ns
+        self._halt = threading.Event()
+        self._faden = threading.Thread(target=self._laufen, daemon=True)
+
+    def abgelaufen(self) -> bool:
+        try:
+            st = self.marke.stat()
+        except FileNotFoundError:
+            return True
+        return time.time() - st.st_mtime > (self.anfang if st.st_mtime_ns == self._beginn else self.frist)
+
+    def start(self):
+        self._faden.start()
+        return self
+
+    def stop(self):
+        self._halt.set()
+        self.marke.unlink(missing_ok=True)
+
+    def _laufen(self):
+        while not self._halt.wait(HALTEN_INTERVALL):
+            if self.abgelaufen():
+                self.beim_ende()
+                return
+
+
 def _kind_beendet(pid: int) -> bool:
     """Ist das eigene Kind beendet? Holt es nicht ab (WNOWAIT): Bis zum Abholen bleibt seine PID und damit seine
     Prozessgruppe reserviert. Ohne os.waitid (Python von Apple unter /usr/bin, 3.9) fragt es ps nach dem Zustand:
@@ -1078,8 +1138,18 @@ def vorrang_nehmen(out):
     try:
         # Ohne O_CREAT: Die Datei legt die Einrichtung an (README), Besitzer agentos-release, 0644.
         fh = os.fdopen(os.open(VORRANG_DATEI, os.O_WRONLY | os.O_APPEND), "a")
-        fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        return fh
+        # Ein Entwicklungslauf, der gerade prueft (suite_laeuft), haelt die Sperre fuer Mikrosekunden exklusiv. Daran darf der
+        # Takt nicht fuer den ganzen Lauf seinen Vorrang verlieren (16.12.2026).
+        ende = time.monotonic() + VORRANG_WARTEN_S
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                return fh
+            except BlockingIOError:
+                if time.monotonic() >= ende:
+                    fh.close()
+                    raise
+                time.sleep(0.02)
     except (OSError, BlockingIOError) as e:
         log(out, f"Vorrang der Takt-Suite nicht gesetzt ({type(e).__name__}: {VORRANG_DATEI}), Lauf geht weiter")
         return None
@@ -1158,11 +1228,19 @@ def takt_laeuft() -> bool:
 
 
 def suite_laeuft() -> bool:
-    """Entwicklungslauf: haelt gerade eine Takt-Suite die geteilte Sperre? Eine fehlende Datei heisst nein."""
+    """Entwicklungslauf: haelt gerade eine Takt-Suite die geteilte Sperre? Eine fehlende Datei heisst nein.
+
+    Geprueft wird mit einer exklusiven Sperre, deshalb nacheinander: Zwei Laeufe, die im selben Augenblick pruefen, hielten
+    sich sonst gegenseitig fuer den Takt. Am 16.12.2026 verdraengte das einen Lauf, obwohl keine Suite rechnete."""
+    SLOTS.mkdir(parents=True, exist_ok=True)
+    with os.fdopen(os.open(SLOTS / "vorrang-pruefung.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w") as reihe:
+        fcntl.flock(reihe, fcntl.LOCK_EX)
+        return _suite_haelt()
+
+
+def _suite_haelt() -> bool:
     try:
         fh = open(VORRANG_DATEI, "r")
-    except FileNotFoundError:
-        return False
     except OSError:
         return False
     try:
@@ -1266,14 +1344,19 @@ def angebot(args):
 
 
 def cmd_run(args, from_gate, kurz=False):
-    """run <arbeitsbereich> <unterordner|.> <setup> <timeout> <wartezeit> <detach 0|1> [teile=N] -- <befehl…>"""
+    """run <arbeitsbereich> <unterordner|.> <setup> <timeout> <wartezeit> <detach 0|1> [teile=N] [halten=S] -- <befehl…>"""
     if mac_rolle() and not mac_frei():
         die("Mac belegt, kein Lauf", RC_VORRANG)
     if "--" not in args:
         die("run: -- fehlt")
     i = args.index("--")
     head, command = args[:i], args[i + 1:]
-    teile = 1
+    teile, halten = 1, 0
+    if len(head) > 6 and head[-1].startswith("halten="):
+        m = HALTEN_RE.match(head.pop())
+        if not m or not HALTEN_VON <= int(m.group(1)) <= HALTEN_BIS:
+            die(f"run: halten={HALTEN_VON}..{HALTEN_BIS}")
+        halten = int(m.group(1))
     if len(head) == 7:
         m = TEILE_RE.match(head.pop())
         if not m:
@@ -1284,6 +1367,8 @@ def cmd_run(args, from_gate, kurz=False):
     ws, sub, setup, timeout, wait_max, detach = head
     if not NAME_RE.match(ws) or not REL_RE.match(sub) or setup not in ("python", "node", "none"):
         die("run: ungültige Angabe")
+    if halten and detach != "1":
+        die("run: halten gilt nur mit --detach")
     if kurz:
         if rolle() == "takt" or os.environ.get("STUDIO_CI_KURZ") != "1":
             die("Kurzplatz nicht aktiv, bitte mit --normal starten", RC_VORRANG)
@@ -1331,11 +1416,15 @@ def cmd_run(args, from_gate, kurz=False):
         devnull = os.open(os.devnull, os.O_RDONLY)
         os.dup2(devnull, 0)
         out = sys.stdout
+        meta["pid"] = os.getpid()                       # #6989: status erkennt einen Lauf, dessen Prozess weg ist
+        (RUNS / f"{run_id}.json").write_text(json.dumps(meta))
     else:
         out = Tee(sys.stdout, open(RUNS / f"{run_id}.log", "w", buffering=1))
         out.beim_fehler = lambda: client_weg(out)
         waechter = AbrissWaechter(lambda: client_weg(out)).start()      # #6795, nur ohne --detach
     abbruch_vorbereiten()
+    if halten:
+        waechter = NachfrageWaechter(_halten_marke(run_id), halten, lambda: nicht_mehr_gefragt(out)).start()
     try:
         rc = execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out, teile)
     finally:
@@ -1851,13 +1940,29 @@ def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out,
     return rc
 
 
+def _meta_lesen(p: Path) -> dict:
+    """Die Angaben eines Laufs. Der Lauf schreibt sie an Ort und Stelle neu, ein Leser kann dazwischen eine leere Datei treffen."""
+    for _ in range(10):
+        try:
+            return json.loads(p.read_text())
+        except ValueError:
+            time.sleep(0.1)
+    die("Angaben zum Lauf nicht lesbar", 1)
+
+
 def cmd_status(args):
     if len(args) != 1 or not RUN_RE.match(args[0]):
         die("status <lauf-id>")
     p = RUNS / f"{args[0]}.json"
     if not p.is_file():
         die("unbekannter Lauf", 3)
-    print(p.read_text())
+    nachgefragt(args[0])
+    d = _meta_lesen(p)
+    if d.get("status") == "läuft" and d.get("pid") and not _lebt(d["pid"]):
+        d = _meta_lesen(p)                              # gerade eben fertig geworden?
+        if d.get("status") == "läuft":
+            d["status"] = "verloren"                    # Prozess weg ohne Ergebnis, etwa nach einem Neustart von studio
+    print(json.dumps(d))
     return 0
 
 
@@ -1867,6 +1972,7 @@ def cmd_log(args):
     p = RUNS / f"{args[0]}.log"
     if not p.is_file():
         die("kein Log", 3)
+    nachgefragt(args[0])
     sys.stdout.write(p.read_text(errors="replace"))
     for t in sorted(RUNS.glob(f"{args[0]}.teil*.log"), key=lambda x: int(x.name.rsplit("teil", 1)[1][:-4])):
         sys.stdout.write(f"\n===== {t.name} =====\n" + t.read_text(errors="replace"))
