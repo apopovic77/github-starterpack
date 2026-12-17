@@ -80,7 +80,12 @@ TEST_ENV=CLOUD_API_DATA_DIR=$TMPDIR/daten TEST_ZEITFAKTOR=2
     leeres, nur lesbares tmpfs. Dasselbe gilt für `~/.cloud-api-bots`.
   - Ein zweiter Namensraum sperrt die Einhängungen (`umount` scheitert) und gibt dem Lauf wieder die Kennung des
     Aufrufers.
-  - Liegt das Repo selbst in einem dieser Ordner, bleibt dieser sichtbar, mit Hinweis.
+  - Liegt das Repo selbst in einem dieser Ordner, bleibt dieser sichtbar, mit Hinweis. Dasselbe gilt für das Ziel von
+    `.venv`, `venv` und `node_modules` im Repo bzw. in `TEST_DIR`: In Worktrees sind das oft Verweise, und ohne sie fiele
+    Python im Lauf auf das System zurück.
+  - Ohne venv im Repo rechnet der Rückfall am Kern mit dem System-Python. Die Pakete wie in Produktion gibt es nur auf
+    studio und mac. Das sagt die Ausgabe vorn („kein venv im Repo“), nicht erst der `ModuleNotFoundError` (AuthAPI,
+    17.12.).
   - Die Ausgabe nennt „N Datenordner verdeckt“.
 - **Fail-closed:** Geht das Verdecken nicht, startet der Lauf nicht (rc 97). Einen Schalter zum Abschalten gibt es nicht.
 - **`CLOUD_API_DATA_DIR`:** zeigt immer auf `$TMPDIR/daten` des Laufs, wenn er nicht gesetzt ist, auch auf mac.
