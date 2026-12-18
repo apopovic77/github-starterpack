@@ -52,18 +52,39 @@ def _repo(tmp_path, zeilen):
     return root
 
 
-def _install(ci, monkeypatch, rc=0, frist=False):
-    echt = subprocess.run
+class _Installation:
+    """Nachgebautes `playwright install`: zeichnet Aufruf, Umgebung und eigene Prozessgruppe auf."""
+    pid = 4242
 
-    def run(argv, *a, **k):
+    def __init__(self, ci, argv, rc, frist, **k):
+        self.argv, self.rc, self.frist, self.k = list(argv), rc, frist, k
+        self.returncode = None
+        ci.aufrufe["install"].append((self.argv, dict(k.get("env") or {})))
+        ci.aufrufe["gruppe"].append(k.get("start_new_session"))
+
+    def communicate(self, timeout=None):
+        if self.frist:
+            raise subprocess.TimeoutExpired(self.argv, timeout)
+        self.returncode = self.rc
+        return ("Fehler: Download abgebrochen\n" if self.rc else ""), None
+
+    def wait(self, timeout=None):
+        self.returncode = -15
+        return self.returncode
+
+
+def _install(ci, monkeypatch, rc=0, frist=False):
+    echt = subprocess.Popen
+    ci.aufrufe.setdefault("gruppe", [])
+    ci.aufrufe.setdefault("killpg", [])
+
+    def popen(argv, *a, **k):
         if list(argv[1:4]) == ["-m", "playwright", "install"]:
-            ci.aufrufe["install"].append((list(argv), dict(k.get("env") or {})))
-            if frist:
-                raise subprocess.TimeoutExpired(argv, k.get("timeout"))
-            return subprocess.CompletedProcess(argv, rc, "", "Fehler: Download abgebrochen\n" if rc else "")
+            return _Installation(ci, argv, rc, frist, **k)
         return echt(argv, *a, **k)
 
-    monkeypatch.setattr(ci.subprocess, "run", run)
+    monkeypatch.setattr(ci.subprocess, "Popen", popen)
+    monkeypatch.setattr(ci.os, "killpg", lambda pid, sig: ci.aufrufe["killpg"].append((pid, sig)))
 
 
 def _vorbereiten(ci, tmp_path, root, setup="python"):
@@ -114,6 +135,9 @@ def test_gescheiterte_installation_beendet_den_lauf(ci, tmp_path, monkeypatch, f
     with pytest.raises(SystemExit) as e:
         ci.vorbereiten(*(lambda r: (r, r))(_repo(tmp_path, "TEST_BROWSER=chromium\n")), "python", tmp_path / "lauf", out)
     assert e.value.code == 1 and "Browser für Playwright nicht installiert" in out.getvalue()
+    assert ci.aufrufe["gruppe"] == [True]
+    # Nach der Frist geht die ganze Prozessgruppe (Node-Treiber von Playwright), nicht nur der Python-Prozess.
+    assert ci.aufrufe["killpg"] == ([(_Installation.pid, ci.signal.SIGTERM)] if frist else [])
 
 
 def test_node_liest_den_schluessel_nicht(ci, tmp_path, monkeypatch):

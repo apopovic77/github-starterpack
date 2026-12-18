@@ -613,11 +613,23 @@ def prepare_browser(venv_env: dict, namen, out) -> dict:
            "PLAYWRIGHT_BROWSERS_PATH": str(pfad)}
     t0 = time.time()
     with Lock(CACHE / f"{BROWSER_CACHE}.lock"):
+        # Eigene Prozessgruppe: Playwright startet einen Node-Treiber, der nach der Frist sonst verwaist weiterlädt
+        # (Cloud-worker2 H1 zu PR #51). Nach der Frist geht die ganze Gruppe, erst TERM, dann KILL.
+        p = subprocess.Popen([str(py), "-m", "playwright", "install", *namen], env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, start_new_session=True)
         try:
-            r = subprocess.run([str(py), "-m", "playwright", "install", *namen], env=env, capture_output=True,
-                               text=True, timeout=BROWSER_FRIST_S)
-            rc, rest = r.returncode, (r.stdout + r.stderr).strip().splitlines()[-3:]
+            aus, _ = p.communicate(timeout=BROWSER_FRIST_S)
+            rc, rest = p.returncode, (aus or "").strip().splitlines()[-3:]
         except subprocess.TimeoutExpired:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(p.pid, sig)
+                    p.wait(timeout=5)
+                    break
+                except ProcessLookupError:
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
             rc, rest = "frist", []
     if rc != 0:
         log(out, f"Browser für Playwright nicht installiert (rc={rc}): {' '.join(namen)}")
