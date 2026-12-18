@@ -584,6 +584,50 @@ def build_venv(py, venv: Path, workdir: Path, present, extra, cons, out, repo_co
     return True
 
 
+
+# #7423: Browser für Playwright, nur für Repos, die sie in .devops/studio-test.conf verlangen (TEST_BROWSER). Der Cache
+# liegt je Benutzer unter ~/ci/cache, denn HOME ist je Lauf leer. Ohne den Schlüssel ändert sich nichts, die Takt-Suite
+# der cloud-api braucht keinen Browser.
+BROWSER_NAMEN = frozenset({"chromium", "chromium-headless-shell", "firefox", "webkit"})
+BROWSER_CACHE = "ms-playwright"
+BROWSER_FRIST_S = 900
+
+
+def browser_namen(conf: dict, out) -> list:
+    """Namen aus TEST_BROWSER (Leerzeichen trennt), nur aus BROWSER_NAMEN. Ein anderer Wert beendet den Lauf mit rc 2."""
+    namen = conf.get("TEST_BROWSER", "").split()
+    fremd = [n for n in namen if n not in BROWSER_NAMEN]
+    if fremd:
+        log(out, f"TEST_BROWSER: ungültige Angabe {fremd[0]!r} (nur {', '.join(sorted(BROWSER_NAMEN))})")
+        raise SystemExit(2)
+    return sorted(set(namen))
+
+
+def prepare_browser(venv_env: dict, namen, out) -> dict:
+    """`playwright install <namen>` mit dem Playwright der venv in den Cache des Benutzers; lädt nur, was fehlt.
+    Gibt PLAYWRIGHT_BROWSERS_PATH für den Lauf zurück. Scheitert die Installation, endet der Lauf mit rc 1."""
+    pfad = CACHE / BROWSER_CACHE
+    pfad.mkdir(parents=True, exist_ok=True, mode=0o700)
+    py = Path(venv_env["VIRTUAL_ENV"]) / "bin" / "python"
+    env = {"HOME": str(HOME), "LANG": "en_US.UTF-8", "PATH": venv_env.get("PATH", BREW_PATH),
+           "PLAYWRIGHT_BROWSERS_PATH": str(pfad)}
+    t0 = time.time()
+    with Lock(CACHE / f"{BROWSER_CACHE}.lock"):
+        try:
+            r = subprocess.run([str(py), "-m", "playwright", "install", *namen], env=env, capture_output=True,
+                               text=True, timeout=BROWSER_FRIST_S)
+            rc, rest = r.returncode, (r.stdout + r.stderr).strip().splitlines()[-3:]
+        except subprocess.TimeoutExpired:
+            rc, rest = "frist", []
+    if rc != 0:
+        log(out, f"Browser für Playwright nicht installiert (rc={rc}): {' '.join(namen)}")
+        for zeile in rest:
+            log(out, f"  {zeile[:200]}")
+        raise SystemExit(1)
+    log(out, f"Browser für Playwright bereit ({' '.join(namen)}) in {time.time() - t0:.0f} s")
+    return {"PLAYWRIGHT_BROWSERS_PATH": str(pfad)}
+
+
 def local_file_deps(workdir: Path, out) -> list:
     """Relative Ziele aller "file:"-Abhängigkeiten aus package.json, nur innerhalb des Arbeitsbereichs."""
     try:
@@ -1767,8 +1811,11 @@ def vorbereiten(root, workdir, setup, run_tmp, out):
         if bad:
             log(out, f"TEST_PIP: ungültige Angabe {bad[0]!r} (nur Paket[extra]==Version)")
             raise SystemExit(2)
+        browser = browser_namen(repo_conf(root), out)
         env.update(prepare_python(workdir, ["requirements.lock", "requirements.txt", "requirements-dev.txt",
                                             "requirements-test.txt"], out, extra, root=root))
+        if browser:
+            env.update(prepare_browser(env, browser, out))
     elif setup == "node":
         env.update(prepare_node(workdir, out))
     build_git_index(root, out)

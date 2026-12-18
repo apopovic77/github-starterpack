@@ -1,0 +1,123 @@
+"""#7423: Browser für Playwright auf studio, nur wenn das Repo sie verlangt (`TEST_BROWSER` in .devops/studio-test.conf).
+
+Anlass: kundenrundgang `tests/test_browser.py` startete auf studio keinen Browser (43 rot, „Executable doesn't exist“).
+Auf studio gab es keinen Playwright-Cache, und HOME ist je Lauf leer. Geprüft wird `vorbereiten` am echten Skript; nur
+die venv, der Git-Index und `subprocess.run` für `playwright install` sind nachgebaut. Kein Netz."""
+import importlib.machinery
+import importlib.util
+import io
+import subprocess
+from pathlib import Path
+
+import pytest
+
+HIER = Path(__file__).resolve().parent.parent
+
+
+def _laden():
+    lader = importlib.machinery.SourceFileLoader("studio_ci_browser", str(HIER / "studio-ci"))
+    spec = importlib.util.spec_from_loader("studio_ci_browser", lader)
+    modul = importlib.util.module_from_spec(spec)
+    lader.exec_module(modul)
+    return modul
+
+
+@pytest.fixture
+def ci(tmp_path, monkeypatch):
+    m = _laden()
+    home = tmp_path / "home"
+    for name, pfad in {"HOME": home, "CI": home / "ci", "WS": home / "ci" / "ws", "CACHE": home / "ci" / "cache",
+                       "RUNS": home / "ci" / "runs", "SLOTS": home / "ci" / "slots"}.items():
+        monkeypatch.setattr(m, name, pfad, raising=False)
+    m.ensure_dirs()
+    venv = home / "ci" / "cache" / "venv" / "py3.13-test"
+    aufrufe = {"python": 0, "install": []}
+
+    def python(workdir, req, out, extra, root=None):
+        aufrufe["python"] += 1
+        return {"VIRTUAL_ENV": str(venv), "PATH": f"{venv}/bin:" + m.BREW_PATH}
+
+    monkeypatch.setattr(m, "prepare_python", python)
+    monkeypatch.setattr(m, "build_git_index", lambda *a, **k: None)
+    monkeypatch.setattr(m, "raise_nofile", lambda *a, **k: None)
+    monkeypatch.setattr(m, "_pg_aktiv", lambda: False, raising=False)
+    m.aufrufe, m.venv = aufrufe, venv
+    return m
+
+
+def _repo(tmp_path, zeilen):
+    root = tmp_path / "ws"
+    (root / ".devops").mkdir(parents=True)
+    (root / ".devops" / "studio-test.conf").write_text("TEST_SETUP=python\n" + zeilen)
+    return root
+
+
+def _install(ci, monkeypatch, rc=0, frist=False):
+    echt = subprocess.run
+
+    def run(argv, *a, **k):
+        if list(argv[1:4]) == ["-m", "playwright", "install"]:
+            ci.aufrufe["install"].append((list(argv), dict(k.get("env") or {})))
+            if frist:
+                raise subprocess.TimeoutExpired(argv, k.get("timeout"))
+            return subprocess.CompletedProcess(argv, rc, "", "Fehler: Download abgebrochen\n" if rc else "")
+        return echt(argv, *a, **k)
+
+    monkeypatch.setattr(ci.subprocess, "run", run)
+
+
+def _vorbereiten(ci, tmp_path, root, setup="python"):
+    out = io.StringIO()
+    env = ci.vorbereiten(root, root, setup, tmp_path / "lauf", out)
+    return env, out.getvalue()
+
+
+def test_ohne_schluessel_kein_browser(ci, tmp_path, monkeypatch):
+    _install(ci, monkeypatch)
+    env, _ = _vorbereiten(ci, tmp_path, _repo(tmp_path, "TEST_CMD=python -m pytest -q\n"))
+    assert ci.aufrufe["install"] == [] and "PLAYWRIGHT_BROWSERS_PATH" not in env and ci.aufrufe["python"] == 1
+
+
+def test_gueltiger_schluessel_installiert_in_den_cache_des_benutzers(ci, tmp_path, monkeypatch):
+    _install(ci, monkeypatch)
+    env, aus = _vorbereiten(ci, tmp_path, _repo(tmp_path, "TEST_BROWSER=chromium-headless-shell\n"))
+    cache = str(ci.CACHE / "ms-playwright")
+    assert [a for a, _ in ci.aufrufe["install"]] == [
+        [str(ci.venv / "bin" / "python"), "-m", "playwright", "install", "chromium-headless-shell"]]
+    _, umgebung = ci.aufrufe["install"][0]
+    assert umgebung["PLAYWRIGHT_BROWSERS_PATH"] == cache and umgebung["HOME"] == str(ci.HOME)
+    # Der Lauf selbst bekommt den Cache, sein HOME bleibt das leere je Lauf.
+    assert env["PLAYWRIGHT_BROWSERS_PATH"] == cache and env["HOME"] == str(tmp_path / "lauf" / "home")
+    assert "Browser für Playwright bereit" in aus
+
+
+def test_mehrere_namen_einmal_und_sortiert(ci, tmp_path, monkeypatch):
+    _install(ci, monkeypatch)
+    _vorbereiten(ci, tmp_path, _repo(tmp_path, "TEST_BROWSER=webkit chromium webkit\n"))
+    assert [a[4:] for a, _ in ci.aufrufe["install"]] == [["chromium", "webkit"]]
+
+
+@pytest.mark.parametrize("wert", ["chrome", "chromium;rm", "--with-deps", "chromium --force"])
+def test_ungueltiger_schluessel_rc_2_vor_der_venv(ci, tmp_path, monkeypatch, wert):
+    _install(ci, monkeypatch)
+    out = io.StringIO()
+    with pytest.raises(SystemExit) as e:
+        ci.vorbereiten(*(lambda r: (r, r))(_repo(tmp_path, f"TEST_BROWSER={wert}\n")), "python", tmp_path / "lauf", out)
+    assert e.value.code == 2 and "TEST_BROWSER: ungültige Angabe" in out.getvalue()
+    assert ci.aufrufe["python"] == 0 and ci.aufrufe["install"] == []
+
+
+@pytest.mark.parametrize("frist", [False, True])
+def test_gescheiterte_installation_beendet_den_lauf(ci, tmp_path, monkeypatch, frist):
+    _install(ci, monkeypatch, rc=1, frist=frist)
+    out = io.StringIO()
+    with pytest.raises(SystemExit) as e:
+        ci.vorbereiten(*(lambda r: (r, r))(_repo(tmp_path, "TEST_BROWSER=chromium\n")), "python", tmp_path / "lauf", out)
+    assert e.value.code == 1 and "Browser für Playwright nicht installiert" in out.getvalue()
+
+
+def test_node_liest_den_schluessel_nicht(ci, tmp_path, monkeypatch):
+    _install(ci, monkeypatch)
+    monkeypatch.setattr(ci, "prepare_node", lambda workdir, out: {})
+    env, _ = _vorbereiten(ci, tmp_path, _repo(tmp_path, "TEST_BROWSER=chromium\n"), setup="node")
+    assert ci.aufrufe["install"] == [] and "PLAYWRIGHT_BROWSERS_PATH" not in env

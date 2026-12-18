@@ -55,6 +55,22 @@ TEST_PIP=pytest-asyncio==1.3.0 greenlet
 TEST_WAIT=600
 ```
 
+### Browser für Playwright (`TEST_BROWSER`, #7423)
+
+Ein Repo, dessen Tests einen echten Browser starten, nennt ihn in `.devops/studio-test.conf`, etwa
+`TEST_BROWSER=chromium-headless-shell`. Erlaubt sind `chromium`, `chromium-headless-shell`, `firefox` und `webkit`,
+mehrere mit Leerzeichen. Ein anderer Wert beendet den Lauf mit rc 2. Nur bei `TEST_SETUP=python`.
+
+- Nach der venv ruft studio-ci `<venv>/bin/python -m playwright install <namen>` auf. Die Browser liegen je Benutzer
+  unter `~/ci/cache/ms-playwright`, unter einer Sperre. Playwright lädt nur, was der Version fehlt, sonst kehrt der
+  Aufruf sofort zurück. Der Lauf bekommt `PLAYWRIGHT_BROWSERS_PATH` auf diesen Ordner, sein HOME bleibt das leere je Lauf.
+- Scheitert die Installation (oder dauert sie über 900 s), endet der Lauf mit „Browser für Playwright nicht installiert“
+  und rc 1, mit den letzten Zeilen von Playwright.
+- Ohne den Schlüssel ändert sich nichts. Die Takt-Suite der cloud-api startet keinen Browser und setzt ihn nicht.
+- Alte Browser-Fassungen räumt Playwright beim nächsten Installieren selbst weg, sobald keine venv mehr auf sie zeigt.
+  `studio-ci aufraeumen` lässt den Ordner stehen.
+- **Rückweg:** vorige studio-ci einspielen. Der Schlüssel wird dann nicht mehr gelesen, der Cache stört nicht.
+
 ### Umgebung für jeden Lauf (`TEST_ENV`, #7325)
 
 ```ini
@@ -489,6 +505,7 @@ Auslagern auf mac, wenn zwei Suiten gleichzeitig liefen.
 - **Python:** venv je Hash von `requirements.lock`, `requirements*.txt`, `TEST_PIP` und der Python-Version
   unter `~/ci/cache/venv/`. Gibt es eine `requirements.lock`, wird sie statt `requirements.txt` installiert.
   `pytest` und `pytest-xdist` sind immer dabei.
+- **Browser (#7423):** nur mit `TEST_BROWSER`, unter `~/ci/cache/ms-playwright/`, siehe oben.
 - **Node:** `npm ci` je Hash von `package.json` und `package-lock.json` unter `~/ci/cache/node/`.
   Der Arbeitsbereich bekommt einen APFS-Klon (`cp -c`), sofort und ohne Platzbedarf. Lokale
   `file:`-Abhängigkeiten (etwa `vendor/*.tgz`) kommen mit und zählen zum Cache-Schlüssel.
