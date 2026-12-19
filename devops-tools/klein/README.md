@@ -16,6 +16,8 @@ Anlass: Alex, 15.12.2026 (#6834). Eine kleine Änderung soll in unter 30 Minuten
 
 Das Skript prüft den Ausgangsstand, rollt aus, prüft Health, den laufenden Commit, feste Antworten und das Journal. Ist etwas rot, stellt es selbst auf den alten Inhalt zurück und prüft den ebenso.
 
+Scheitert `./devops release`, nennt die Ausgabe das ganze Protokoll. Je Lauf und Schritt gibt es eine eigene Datei (`klein-release-<Zeit>-<Prozess>-vor.log` bzw. `-zurueck.log` im git-Ordner des Checkouts), nach 30 Tagen räumt das Skript sie weg.
+
 ## Einrichten
 
 1. `klein.conf.beispiel` nach `.devops/klein.conf` kopieren und anpassen. Der Health-Endpunkt muss den laufenden Commit nennen. Viele Repos schließen `.devops/*` in der `.gitignore` aus: dann dort `!.devops/klein.conf` ergänzen und mit `git ls-files .devops/klein.conf` nachsehen, ob die Datei wirklich im Repo ist.
