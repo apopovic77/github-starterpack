@@ -125,9 +125,18 @@ TEST_TEILE=6
 TEST_DATEIEN=tests/test_*.py
 ```
 
-- Die Dateien aus `TEST_DATEIEN` (Muster relativ zu `TEST_DIR`, mehrere durch Leerzeichen) gehen sortiert
-  reihum auf `TEST_TEILE` Prozesse, wie in `release.yml` von cloud-api (#3718). Bekannte
-  Reihenfolge-Abhängigkeiten bleiben je Teil erhalten.
+- Die Dateien aus `TEST_DATEIEN` (Muster relativ zu `TEST_DIR`, mehrere durch Leerzeichen) gehen auf
+  `TEST_TEILE` Prozesse. Je Teil bleiben sie sortiert (#3718).
+- **Nach Dauer (#7638):** Nach jedem grünen aufgeteilten pytest-Lauf merkt sich studio-ci je Arbeitsbereich, wie lange
+  jede Testdatei gerechnet hat und in welchem Teil sie lag (`~/ci/dauer/<arbeitsbereich>.json`, gemessen mit
+  `--junitxml`). Beim nächsten Lauf bleibt jede Datei in ihrem Teil, solange der längste Teil voraussichtlich höchstens
+  10 % länger rechnet als der kürzeste. Neue Dateien kommen in den kürzesten Teil. Sonst wird neu verteilt: die längsten
+  zuerst, immer in den Teil mit der kleinsten Summe. Dateien ohne Messwert zählen mit dem Mittel.
+  - Das Protokoll nennt die erwarteten Sekunden je Teil. Fehlt die Messung oder ist sie unlesbar, wird sortiert reihum
+    verteilt wie früher. Eine gescheiterte Messung ändert das Ergebnis des Laufs nie.
+  - **Neu messen:** die Datei des Arbeitsbereichs löschen. **Rückweg:** vorige studio-ci einspielen, die Dateien stören nicht.
+  - **Grenze:** Rechnet eine einzelne Datei länger als ein Teil im Mittel, bleibt ihr Teil der längste. Der lokale
+    Rückfall auf arkserver misst nicht und verteilt weiter reihum.
 - Jeder Teil bekommt ein eigenes `TMPDIR` und `STUDIO_TEIL=<n>`. Wer Daten nach `$TMPDIR` schreibt (wie
   cloud-api mit `CLOUD_API_DATA_DIR`), ist damit je Teil getrennt.
 - Rückgabewert 0 nur, wenn alle Teile 0 liefern. Die Ausgabe zeigt je Teil `FAILED`/`ERROR` und die letzte
