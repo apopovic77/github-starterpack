@@ -14,7 +14,9 @@
 set -uo pipefail
 NEU=${1:?sha}; ZWEIG=${2:?zweig}; LOG=${3:?suite-log}; cd "${4:-.}" || exit 1
 z(){ date -u +%H:%M:%SZ; }
-PROT=$(git rev-parse --git-path klein-release.log)   # nicht .git/…: in einem verknuepften Arbeitsordner ist .git eine Datei
+# Ein Protokoll je Lauf und Schritt: das Zurueckstellen ueberschreibt sonst den Grund, aus dem es noetig wurde.
+# --git-path statt .git/…: in einem verknuepften Arbeitsordner ist .git eine Datei
+PROT=$(git rev-parse --git-path "klein-release-$(date -u +%Y%m%dT%H%M%SZ)-$$")
 nein(){ echo "$1"; exit "${2:-1}"; }
 KONF=${KLEIN_CONF:-.devops/klein.conf}               # anderer Ort nur fuer den ersten Lauf, bevor die Datei auf main ist
 [ -f "$KONF" ] || nein "$KONF fehlt"
@@ -76,7 +78,8 @@ ausrollen(){
   local h id="" seit; h=$(git rev-parse HEAD) || return 1; echo "$1 ${h:0:7} Start $(z)"
   seit=$(ssh "$SSH_ZIEL" 'date +%s') && [[ "$seit" =~ ^[0-9]{10}$ ]] || { echo "  Uhr des Ziels nicht lesbar"; return 1; }
   git push -q origin dev || return 1
-  ./devops release > "$PROT" 2>&1 || { echo "  ./devops release scheitert"; tail -3 "$PROT"; return 1; }
+  ./devops release > "$PROT-$1.log" 2>&1 \
+    || { echo "  ./devops release scheitert, ganzes Protokoll: $(realpath "$PROT-$1.log")"; tail -3 "$PROT-$1.log"; return 1; }
   for _ in $(seq 1 24); do   # nur der Ausroll-Workflow: zu demselben Commit laufen oft noch andere
     id=$(gh run list -R "$REPO" -b main -w "${WORKFLOW:-deploy.yml}" -L 5 --json databaseId,headSha -q ".[]|select(.headSha==\"$h\")|.databaseId" | head -1) || id=""
     [ -n "$id" ] && break; sleep "${KLEIN_TAKT_S:-3}"
@@ -84,6 +87,7 @@ ausrollen(){
   [ -n "$id" ] && gh run watch "$id" -R "$REPO" --exit-status > /dev/null 2>&1 || { echo "  Lauf rot (${id:-keiner})"; return 1; }
   pruefen "$h" "$seit"
 }
+find "$(dirname "$PROT")" -maxdepth 1 -name 'klein-release-*.log' -mtime +30 -delete   # aeltere braucht niemand mehr
 git merge -q --no-edit "$NEU" || { git merge --abort; nein "Zusammenfuehren scheitert"; }
 # heraus muss genau der Inhalt kommen, ueber den die Suite gelaufen ist
 git diff --quiet "$NEU" HEAD || { git reset -q --keep origin/dev; nein "main hat Inhalt, den die Suite nicht kennt: Zweig auffrischen"; }

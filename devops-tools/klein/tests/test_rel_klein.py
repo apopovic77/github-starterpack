@@ -102,6 +102,20 @@ def test_rot_stellt_selbst_zurueck(welt):
     assert rc == 4 and "zurueckgestellt" in aus and live == ["neu", "alt"] and _main(welt) == "alt"
 
 
+def test_das_protokoll_des_gescheiterten_versuchs_bleibt(welt):
+    """Twice on 18.12.2026 the way back overwrote the only record of why `./devops release` had failed."""
+    _datei(welt.w / "devops", '#!/bin/bash\nif [ "$(cat app.txt)" = neu ]; then printf "GRUND\\n1\\n2\\n3\\n"; exit 1; fi\n'
+           'echo ZURUECK; git push -q origin HEAD:main\n')
+    _git(welt.w, "commit", "-qam", "devops"); _git(welt.w, "push", "-q", "origin", "dev", "dev:main")
+    alt = welt.w / ".git/klein-release-20260101T000000Z-1-vor.log"
+    alt.write_text("alt"); os.utime(alt, (0, 0))
+    rc, aus, _ = welt.lauf(welt.zweig())
+    assert rc == 4, aus
+    vor, zurueck = (list((welt.w / ".git").glob(f"klein-release-*-{s}.log")) for s in ("vor", "zurueck"))
+    assert len(vor) == len(zurueck) == 1 and "GRUND" in vor[0].read_text() and "ZURUECK" in zurueck[0].read_text()
+    assert str(vor[0].resolve()) in aus and not alt.exists()
+
+
 def test_probe_rot_belegt_den_rueckweg(welt):
     rc, _, live = welt.lauf(welt.zweig(), PROBE_ROT="1")
     assert rc == 4 and live == ["neu", "alt"] and _main(welt) == "alt"
