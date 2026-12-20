@@ -12,7 +12,8 @@ Optionen:
     --detach        nicht warten, Lauf-ID ausgeben (lange Suiten, Codex)
     --halten S      nur mit --detach: Der Lauf endet, wenn S Sekunden lang niemand status oder log abfragt (60 bis 1800)
     --local         gleich lokal, gedrosselt (Linux: agent-tests.slice, höchstens 3 Läufe zugleich;
-                    macOS: agentos-schwer, taskpolicy -b)
+                    macOS: agentos-schwer, taskpolicy -b). Kundenbenutzer (Gruppe agentos-agents) rechnen
+                    immer so, nie auf studio (#7815)
     --timeout S     Zeitlimit in Sekunden (Vorgabe 1800, höchstens 1800, für die Takt-Suite auf studio 2700)
     --cmd "…"       Testbefehl für diesen Lauf statt aus der Konfiguration
     --dir D         Unterordner für diesen Lauf (statt TEST_DIR)
@@ -51,6 +52,7 @@ Nie mitgeschickt: .git, node_modules, .venv/venv, .env*, *.key, *.pem, secrets/,
 """
 import fcntl
 import fnmatch
+import grp
 import json
 import os
 import pwd
@@ -87,13 +89,15 @@ FALLBACK_RC = 75
 # 02.12.2026). Liegt die Datei vor, endet jeder Lauf sofort mit rc 75 (EX_TEMPFAIL, später erneut) und ihrem Text,
 # ohne Abgleich, ohne Rückfall auf arkserver und ohne --local. status, log und ping gehen weiter. Die Datei liegt in
 # einem für alle lesbaren Ordner; ist sie da, aber nicht lesbar, gilt der Lauf als pausiert.
+# #7815: Am Kern liegt der Ordner unter /var/lib/studio-test (root 0755, Dateien 0644), nicht mehr in /var/lib/agentos.
+# Den sperrt die Kern-Sperre (P62) fuer Kundenbenutzer, und die Pause galt fuer sie dadurch immer.
 # #4942: Auf mac (macOS) gibt es kein /var/lib/agentos. Pause und Sperre liegen dort im Home des Benutzers, unter dem
 # die Agenten laufen (alex), damit sie ohne root gesetzt werden koennen.
 # Das Heim kommt aus der Benutzerdatenbank, nicht aus $HOME: Agenten mit eigenem HOME (etwa Gemini) und Testaufrufe
 # saehen sonst weder Pause noch Sperre noch agentos-schwer (Cloud-worker2, M1 zu #4942).
 HEIM = Path(pwd.getpwuid(os.getuid()).pw_dir)
 BETRIEB_DIR = (HEIM / "Library" / "Application Support" / "arkturian" / "studio-test"
-               if sys.platform == "darwin" else Path("/var/lib/agentos"))
+               if sys.platform == "darwin" else Path("/var/lib/studio-test"))
 PAUSE_DATEI = BETRIEB_DIR / "studio-test.pause"
 PAUSE_RC = 75
 # #4758 c (Cloud ae955d7c): studio sperren, ohne die Läufe anzuhalten. Liegt die Datei vor, gilt studio als nicht
@@ -101,6 +105,9 @@ PAUSE_RC = 75
 # `ping` endet mit rc 255, also rechnet auch die Release-Suite (suite.yml) auf dem Runner. status und log gehen weiter.
 SPERR_DATEI = BETRIEB_DIR / "studio-gesperrt"
 SPERR_RC = 255
+# #7815 (Cloud-Operator, Kern-Sperre P62): Kundenbenutzer rechnen nie auf studio. studio ist ein fremder Knoten mit
+# geteilten Caches, Kundencode gehoert nicht dorthin. Wer in dieser Gruppe ist, rechnet immer lokal am Kern.
+KUNDEN_GRUPPE = "agentos-agents"
 # #6012 (#6001): Als root liefe die Testsuite als root. Ein `rm -f /dev/null` in einem Test löscht dann das Gerät am Kern
 # (10.12.2026, zweimal). studio-test bricht deshalb als root ab, bevor irgendetwas läuft, auf jedem Weg.
 ROOT_RC = 1
@@ -747,11 +754,29 @@ def gesperrt():
     return " ".join(grund.split())[:300] or "ohne Angabe"
 
 
+def kundenbenutzer():
+    """True, wenn der Aufrufer (primaer oder zusaetzlich) in KUNDEN_GRUPPE ist. Nur unter Linux, wo es sie gibt."""
+    if sys.platform != "linux":
+        return False
+    try:
+        gid = grp.getgrnam(KUNDEN_GRUPPE).gr_gid
+    except KeyError:
+        return False
+    return gid == os.getgid() or gid in os.getgroups()
+
+
+KUNDE_ZEILE = f"Kundenbenutzer (Gruppe {KUNDEN_GRUPPE}): rechnet lokal am Kern, nicht auf studio (#7815)"
+
+
 def main():
     if os.geteuid() == 0:
         say("läuft nicht als root (#6012). Bitte als normaler Benutzer starten, etwa als alex.")
         return ROOT_RC
     argv = sys.argv[1:]
+    kunde = kundenbenutzer()
+    if kunde and argv and argv[0] in ("status", "log", "ping"):
+        say(f"{KUNDE_ZEILE}, also kein {argv[0]} dort")
+        return SPERR_RC
     if argv and argv[0] == "ping" and gesperrt() is not None:
         say(f"studio gesperrt: {gesperrt()}")
         return SPERR_RC
@@ -809,10 +834,16 @@ def main():
     if halten and not detach:
         sys.exit("studio-test: --halten gilt nur mit --detach")
     timeout = min(studio_timeout, 1800)  # Lokale Läufe und Rückfall behalten ihre Grenze.
+    if kunde:
+        # Wie --local. --kurz, --detach und --streng gelten nur fuer studio und entfallen hier mit Hinweis.
+        entfaellt = [o for o, an in (("--kurz", over.get("TEST_KURZ") == "1"), ("--detach", detach),
+                                     ("--streng", over.get("TEST_STRENG") == "1")) if an]
+        say(KUNDE_ZEILE + (f", ohne {' '.join(entfaellt)}" if entfaellt else ""))
+        local, detach = True, False
     root = repo_root()
     conf = load_conf(root, over)
     kurz = conf.get("kurz", False) and not local
-    if local and over.get("TEST_KURZ") == "1":
+    if local and over.get("TEST_KURZ") == "1" and not kunde:
         sys.exit("studio-test: --kurz braucht studio, nicht mit --local kombinieren")
     if kurz:
         studio_timeout = min(studio_timeout, 300)

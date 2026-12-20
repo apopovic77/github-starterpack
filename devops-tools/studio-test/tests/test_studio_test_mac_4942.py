@@ -158,8 +158,9 @@ def test_quelltext_laeuft_unter_python_3_9():
         assert neu_ab_310 not in text, neu_ab_310
 
 
-def test_pause_und_sperre_unter_linux_wie_bisher(monkeypatch):
+def test_pause_und_sperre_unter_linux_in_eigenem_ordner(monkeypatch):
+    """#7815: nicht mehr in /var/lib/agentos, den die Kern-Sperre fuer Kundenbenutzer zumacht."""
     monkeypatch.setattr(sys, "platform", "linux")
     m = _laden("studio_test_mac_4942_linux")
-    assert m.PAUSE_DATEI == Path("/var/lib/agentos/studio-test.pause")
-    assert m.SPERR_DATEI == Path("/var/lib/agentos/studio-gesperrt")
+    assert m.PAUSE_DATEI == Path("/var/lib/studio-test/studio-test.pause")
+    assert m.SPERR_DATEI == Path("/var/lib/studio-test/studio-gesperrt")
