@@ -451,8 +451,8 @@ Anlass: Am 10.12. lief die cloud-api-Suite per `studio-test --local` als root am
 ### Pause am Kern (02.12.2026)
 
 Der Betrieb kann alle `studio-test`-Läufe am Kern anhalten, etwa bei hoher Last oder während einer Release-Suite.
-- **Schalten:** Datei `/var/lib/studio-test/studio-test.pause` (root, 0644) mit einer Zeile Grund, z. B. „bis Takt 23 live ist“.
-  Der Ordner gehört root (0755). Bis 20.12.2026 lag die Datei in `/var/lib/agentos`, siehe #7815 unten.
+- **Schalten:** Datei `/etc/studio-test/studio-test.pause` (root, 0644) mit einer Zeile Grund, z. B. „bis Takt 23 live ist“.
+  Der Ordner gehört root (0755). Bis 20.12.2026 lag die Datei in `/var/lib/agentos`, kurz in `/var/lib/studio-test`, siehe #7815 unten.
 - **Wirkung:** Jeder Lauf endet sofort mit rc 75 und der Meldung `studio-test: pausiert: <Grund>. Bitte später erneut versuchen.`
   - Das gilt auch für `--local`, `--detach` und `-n`.
   - Es gibt keinen Abgleich und keinen Rückfall auf arkserver.
@@ -473,7 +473,7 @@ Anlass: Am 02.12. hing auf studio das Dateisystem rechnerweit (auch `mount`, `to
 - **b) Vorrang:** Läufe starten mit `taskpolicy -c utility` und `nice`. Jaschas Arbeit geht vor, die Läufe nutzen aber alle Kerne.
   - Erst war es `-b`. Das legt die Läufe unter macOS auf die Effizienzkerne und drosselt die Platte. Die Takt-Suite von Takt 23 brauchte damit über 30 min statt 9 min (rc 124 bei 71–82 %), deshalb seit 02.12. 17:0xZ `utility`.
 - **c) Sperre am Kern** (`studio-test`):
-  - Liegt `/var/lib/studio-test/studio-gesperrt` (eine Zeile Grund) vor, rechnen Läufe sofort gedrosselt auf arkserver. Mit `--streng` bekommt der Aufrufer rc 255.
+  - Liegt `/etc/studio-test/studio-gesperrt` (eine Zeile Grund) vor, rechnen Läufe sofort gedrosselt auf arkserver. Mit `--streng` bekommt der Aufrufer rc 255.
   - `ping` endet mit 255, also rechnet auch die Release-Suite auf dem Runner.
   - `status` und `log` gehen weiter.
   - Freigeben: Datei löschen. Die Pause (siehe oben) geht der Sperre vor.
@@ -493,9 +493,13 @@ Kern-Sperre P62).
 - **Die Pause gilt auch für Kunden** (rc 75), auch wenn sie da, aber nicht lesbar ist. Die Sperre betrifft sie nicht.
 - **Anlass:** Pause und Sperre lagen in `/var/lib/agentos`. Den Ordner sperrt die Kern-Sperre für `agentos-agents`
   (`group:agentos-agents:---`). Jeder Lauf eines Kunden endete deshalb mit „pausiert“, auch `--local`. Seitdem liegen
-  beide in `/var/lib/studio-test`.
-- **Einrichten am Kern:** `install -d -o root -g root -m 0755 /var/lib/studio-test`. Liegt noch eine Datei in
-  `/var/lib/agentos` (`studio-test.pause`, `studio-gesperrt`), wird sie dorthin verschoben.
+  beide in `/etc/studio-test`.
+- **Nicht unter `/var/lib`:** `kern-agenten-sperre` sperrt stündlich jeden Ordner `/var/lib/*`, der keinem Paket gehört,
+  für `agentos-agents`. Der erste Ort `/var/lib/studio-test` war deshalb eine Stunde nach dem Einspielen wieder zu
+  (20.12., 21:04Z), und Kunden waren wieder „pausiert“. `/etc` sperrt sie nicht, und die Pause übersteht einen Neustart.
+- **Einrichten am Kern:** `install -d -o root -g root -m 0755 /etc/studio-test`. Liegt noch eine Datei in
+  `/var/lib/studio-test` (`studio-test.pause`, `studio-gesperrt`), wird sie dorthin verschoben, danach der alte
+  Ordner entfernt.
 - `prod-pakete` bleibt in `/var/lib/agentos` und ist für Kunden nicht lesbar. Der lokale Weg braucht es nicht.
 - **Test:** `tests/test_kundenbenutzer_7815.py`, dazu eine Probe am Kern mit einem Wegwerf-Benutzer in der Gruppe.
 
@@ -518,7 +522,7 @@ Auslagern auf mac, wenn zwei Suiten gleichzeitig liefen.
   - Lokal wird nicht in Teile aufgeteilt.
   - Fehlt `agentos-schwer`, nur `nice` und `taskpolicy` mit Hinweis.
 - **Pause und Sperre** liegen unter macOS in `~/Library/Application Support/arkturian/studio-test/`
-  (`studio-test.pause`, `studio-gesperrt`), weil es dort kein `/var/lib/studio-test` gibt. Gesetzt werden sie wie am Kern.
+  (`studio-test.pause`, `studio-gesperrt`), weil es dort kein `/etc/studio-test` gibt. Gesetzt werden sie wie am Kern.
   Für eine Sperre von studio gilt also: am Kern und auf mac je die Datei anlegen.
 - **Grenze:** Die Paketstände der Produktion (`/var/lib/agentos/prod-pakete`) gibt es nur am Kern. Auf mac rechnet
   studio-test ohne Vorgabe aus Produktion, mit Hinweis. Die `constraints.txt` des Repos gilt trotzdem (#5310).

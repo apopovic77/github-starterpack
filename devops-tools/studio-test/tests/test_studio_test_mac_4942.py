@@ -159,8 +159,8 @@ def test_quelltext_laeuft_unter_python_3_9():
 
 
 def test_pause_und_sperre_unter_linux_in_eigenem_ordner(monkeypatch):
-    """#7815: nicht mehr in /var/lib/agentos, den die Kern-Sperre fuer Kundenbenutzer zumacht."""
+    """#7815: nicht in /var/lib, dort sperrt die Kern-Sperre jeden Ordner ohne Paket fuer Kundenbenutzer."""
     monkeypatch.setattr(sys, "platform", "linux")
     m = _laden("studio_test_mac_4942_linux")
-    assert m.PAUSE_DATEI == Path("/var/lib/studio-test/studio-test.pause")
-    assert m.SPERR_DATEI == Path("/var/lib/studio-test/studio-gesperrt")
+    assert m.PAUSE_DATEI == Path("/etc/studio-test/studio-test.pause")
+    assert m.SPERR_DATEI == Path("/etc/studio-test/studio-gesperrt")
