@@ -386,6 +386,42 @@ def test_chrome_kopien_enden_an_der_grenze_des_laufs(ci, klone, monkeypatch, cap
     assert sum(k.exists() for k in kopien) == bleiben and "Grenze des Laufs" in capsys.readouterr().out
 
 
+def test_chrome_kopien_gescheiterte_versuche_zaehlen_mit(ci, klone, monkeypatch, capsys):
+    """Zweitprüfung Cloud-worker2: Gezählt wurden nur Erfolge, bei lauter Fehlern lief der Aufräumer durch alle Kopien."""
+    for i in range(4):
+        klone(f"code_sign_clone.AAAAA{i}", 2 * TAG)
+    monkeypatch.setattr(ci, "KLON_HOECHSTENS", 2)
+    versucht = []
+
+    def scheitert(dfd, name, st, frist=None):
+        versucht.append(name)
+        raise PermissionError(13, "nein")
+    monkeypatch.setattr(ci, "_weg_relativ", scheitert)
+    assert ci.cmd_aufraeumen([]) == 1
+    assert len(versucht) == 2 and "Grenze des Laufs" in capsys.readouterr().out
+
+
+def test_chrome_kopien_frist_gilt_auch_mitten_im_baum(ci, klone, monkeypatch, capsys):
+    kopie = klone("code_sign_clone.AAAAAA", 2 * TAG)
+    for i in range(20):
+        (kopie / f"datei{i:02}").write_text("x")
+    _alt(kopie, 2 * TAG)
+    zweite = klone("code_sign_clone.BBBBBB", 2 * TAG)
+    uhr = {"t": 0.0}
+    monkeypatch.setattr(ci.time, "monotonic", lambda: uhr["t"])
+    monkeypatch.setattr(ci, "KLON_ZEIT_S", 5)
+    echt = os.unlink
+
+    def unlink(*a, **k):
+        uhr["t"] += 1.0                             # jede Datei dauert eine Sekunde
+        return echt(*a, **k)
+    monkeypatch.setattr(ci.os, "unlink", unlink)
+    assert ci.cmd_aufraeumen([]) == 0               # Zeitgrenze ist kein Fehler
+    uebrig = sum(1 for _, _, d in os.walk(kopie) for _ in d)
+    assert kopie.exists() and uebrig == 21 - 5 and zweite.exists()
+    assert "Grenze des Laufs" in capsys.readouterr().out
+
+
 def test_lesefehler_in_tmp_raeumt_den_rest(ci, monkeypatch, capsys):
     kaputt = _tmp(ci) / "20261201-000000-aaaaa1"
     kaputt.mkdir()
