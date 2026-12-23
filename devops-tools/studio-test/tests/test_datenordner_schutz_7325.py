@@ -31,7 +31,8 @@ st = _laden("studio_test_datenordner_7325")
 def _ns_geht():
     if not sys.platform.startswith("linux") or not shutil.which("unshare"):
         return False
-    return subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "true"], capture_output=True).returncode == 0
+    return subprocess.run(["unshare", "--user", "--map-root-user", "--mount", "--pid", "--fork", "--mount-proc", "true"],
+                          capture_output=True).returncode == 0
 
 
 linux_ns = pytest.mark.skipif(not _ns_geht(), reason="keine Benutzer-Namensräume (nur am Kern relevant)")
@@ -62,10 +63,6 @@ def test_schutz_ordner_nimmt_nur_beschreibbare_verzeichnisse_ohne_verweis_und_oh
     assert [p.name for p in aus] == ["dienst-a", "mit-repo", "bots"]
     aus = st.schutz_ordner(repo, wurzeln=(str(w),), extra=())       # das Repo liegt in mit-repo: bleibt sichtbar
     assert [p.name for p in aus] == ["dienst-a"]
-
-
-def test_ohne_ordner_bleibt_der_befehl_gleich():
-    assert st.abschotten(["echo", "x"], []) == ["echo", "x"]
 
 
 def test_datenordner_vorgabe(tmp_path):

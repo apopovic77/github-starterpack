@@ -86,7 +86,7 @@ TEST_ENV=CLOUD_API_DATA_DIR=$TMPDIR/daten TEST_ZEITFAKTOR=2
   `python -> python3` vorn in den `PATH` (`~/.cache/studio-test/python-shim`), damit der `TEST_CMD` des Repos
   auch dort läuft und niemand auf `--cmd` ausweichen muss.
 
-### Datenordner am Kern verdeckt (#7325, Cloud f9241c5e)
+### Datenordner am Kern verdeckt, nur eigene Prozesse (#7325, #8274)
 
 - **Warum:** Am 17.12. trafen Tests zweimal das Register der laufenden cloud-api: um 11:09Z mit `--cmd` und um 13:53Z mit
   `--cmd` auf einem Zweig ohne `TEST_ENV`. Ein Schutz im Zweig greift bei älteren Zweigen nicht.
@@ -102,17 +102,27 @@ TEST_ENV=CLOUD_API_DATA_DIR=$TMPDIR/daten TEST_ZEITFAKTOR=2
   - Ohne venv im Repo rechnet der Rückfall am Kern mit dem System-Python. Die Pakete wie in Produktion gibt es nur auf
     studio und mac. Das sagt die Ausgabe vorn („kein venv im Repo“), nicht erst der `ModuleNotFoundError` (AuthAPI,
     17.12.).
-  - Die Ausgabe nennt „N Datenordner verdeckt“.
-- **Fail-closed:** Geht das Verdecken nicht, startet der Lauf nicht (rc 97). Einen Schalter zum Abschalten gibt es nicht.
+  - **Nur eigene Prozesse (#8274):** Der Lauf hat auch einen eigenen Prozess-Namensraum. `ps`, `/proc` und `kill` kennen
+    nur seine Prozesse. Anlass: Am 23.12.2026 beendete ein Test, direkt mit `pytest` am Kern gestartet, mit der echten
+    Prozessliste den tmux-Server aller Agenten und mehrere Dienste. Prozess 1 des Laufs ist ein kleines Python, das
+    verwaiste Kinder wegräumt und den Exit weitergibt (Signal: 128+n, Befehl fehlt: 127). Endet `studio-test`, endet der
+    ganze Lauf.
+  - Die Ausgabe nennt „N Datenordner verdeckt (#7325), nur eigene Prozesse sichtbar (#8274)“.
+- **Fail-closed:** Geht das Abschotten nicht, startet der Lauf nicht (rc 97). Einen Schalter zum Abschalten gibt es nicht.
 - **`CLOUD_API_DATA_DIR`:** zeigt immer auf `$TMPDIR/daten` des Laufs, wenn er nicht gesetzt ist, auch auf mac.
 - **Im Namensraum:** Zusatzgruppen erscheinen als `nogroup`, `sudo` geht nicht. Ein Test, der in einen verdeckten Ordner
   schreiben will, scheitert mit `PermissionError`. Das ist ein Befund für den Test, kein Fehler des Werkzeugs.
-- **Grenzen:** `pytest` direkt ohne studio-test und Läufe als root sind nicht geschützt. Auf studio und mac gibt es kein
+- **Grenzen:** `pytest` direkt ohne studio-test und Läufe als root sind nicht geschützt. **Tests deshalb nie direkt am
+  Kern starten.** Über Sockets erreicht ein Lauf weiter Dienste außerhalb, etwa den tmux-Server unter `/tmp/tmux-<uid>`
+  (`tmux kill-server`) oder `systemctl --user`. Auf studio und mac gibt es kein
   Verdecken, dort wirkt nur der Datenordner.
-- **Prüfen:** `tests/test_datenordner_schutz_7325.py`. Am Kern:
+- **Prüfen:** `tests/test_datenordner_schutz_7325.py`, `tests/test_eigene_prozesse_8274.py`. Am Kern:
   `studio-test --local --cmd "python3 -c 'import os; print(len(os.listdir(\"/var/lib/cloud-api\")))'"` muss 0 zeigen.
 - **Eingespielt am 17.12.2026 14:04:39Z** (`ff12d8b7…`, vorher `9c48df1e…`). Rückweg: Client aus
   `/root/backups/studio-test/studio-test.vor-7325b-20261217T140439Z`.
+- **Eigene Prozesse eingespielt am 23.12.2026 09:31:42Z** (`77765610…`, vorher `1c529f37…`). Rückweg geprobt: zurück
+  09:33:27Z (ein Lauf sah 1687 Prozesse), wieder vor 09:34:43Z (3 Prozesse). Sicherung:
+  `/root/backups/studio-test/studio-test.vor-8274-20261223T093142Z`.
 - **Einspielen am Kern nur aus `dev`** (oder einem Zweig, der darauf aufbaut). Ein älterer Zweig bringt den Client ohne
   diesen Schutz zurück. Danach prüfen, dass er wirkt: In einem Repo ergibt
   `studio-test --local --cmd "python3 -c 'import os; print(len(os.listdir(\"/var/lib/cloud-api\")))'"` die Zahl 0, und die
