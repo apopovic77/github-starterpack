@@ -2307,14 +2307,39 @@ TMP_BLEIBT = {"kein-xdg"}                           # XDG_CONFIG_HOME der Läufe
 _ORDNER_OEFFNEN = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
+def _eigenen_oeffnen(dfd: int, name: str, st) -> int:
+    """Ordner `name` in `dfd` öffnen. Tests legen absichtlich Ordner mit Modus 000 oder 300 an; bis #8184 blieben sie
+    stehen, und das Aufräumen endete jede Nacht mit rc 1. Fehlt nur das Recht und gehört der geprüfte Ordner (`st`) dem
+    Benutzer selbst, bekommt er u+rwx. Nie über einen Link: Linux bindet ihn mit O_PATH, macOS ändert mit
+    AT_SYMLINK_NOFOLLOW im gebundenen Ordner `dfd`. Der Aufrufer vergleicht danach Gerät und Inode; ein ausgetauschter
+    Ordner wird nicht geleert. Fremde Ordner bleiben stehen: PermissionError."""
+    try:
+        return os.open(name, _ORDNER_OEFFNEN, dir_fd=dfd)
+    except PermissionError:
+        if st.st_uid != os.geteuid():
+            raise
+    if hasattr(os, "O_PATH"):
+        pfd = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+        try:
+            ist = os.fstat(pfd)
+            if (ist.st_dev, ist.st_ino) != (st.st_dev, st.st_ino):
+                raise OSError(errno.ESTALE, "Ordner wurde ausgetauscht")
+            os.chmod(f"/proc/self/fd/{pfd}", stat.S_IRWXU)
+        finally:
+            os.close(pfd)
+    else:
+        os.chmod(name, stat.S_IRWXU, dir_fd=dfd, follow_symlinks=False)
+    return os.open(name, _ORDNER_OEFFNEN, dir_fd=dfd)
+
+
 def _weg_relativ(dfd: int, name: str, st) -> None:
     """`name` in `dfd` löschen, Ordner rekursiv über Deskriptoren, nie über einen Pfad und nie über einen Link.
-    `st` ist der geprüfte Stand; weicht der geöffnete Ordner ab, wirft es. Rechte ändert es nur am geöffneten Ordner
-    (fchmod). Ein Ordner, der sich nicht öffnen lässt (etwa Modus 000), bleibt stehen: PermissionError (#6698 M2b)."""
+    `st` ist der geprüfte Stand; weicht der geöffnete Ordner ab, wirft es. Rechte ändert es am geöffneten Ordner
+    (fchmod), nur beim Öffnen eines eigenen Ordners ohne Leserecht vorher (`_eigenen_oeffnen`, #8184)."""
     if not stat.S_ISDIR(st.st_mode):
         os.unlink(name, dir_fd=dfd)
         return
-    fd = os.open(name, _ORDNER_OEFFNEN, dir_fd=dfd)
+    fd = _eigenen_oeffnen(dfd, name, st)
     try:
         offen = os.fstat(fd)
         if (offen.st_dev, offen.st_ino) != (st.st_dev, st.st_ino):
@@ -2399,11 +2424,64 @@ def _tmp_putzen(alt, fehler: list) -> int:
     return n
 
 
+# --- Chrome-Kopien (#8184)
+
+KLON_NAME = re.compile(r"code_sign_clone\.[A-Za-z0-9]{6}")
+KLON_ALTER_S = 86400            # ein Lauf dauert höchstens MAX_TAKT_TIMEOUT
+KLON_ZEIT_S = 45 * 60           # danach ist für diese Nacht Schluss, der Rest folgt in der nächsten
+
+
+def _klon_ordner():
+    """Ordner, in den Google Chrome auf macOS bei jedem Start eine Kopie von sich legt (`…/X/com.google.Chrome.
+    code_sign_clone`, neben dem Temp-Ordner des Benutzers). Beendet ein Test Chrome hart, bleibt sie liegen; bis zum
+    23.12.2026 waren es 5.592 mit je rund 1.600 Einträgen."""
+    if sys.platform != "darwin":
+        return None
+    temp = os.confstr(65537)                        # _CS_DARWIN_USER_TEMP_DIR
+    return Path(temp).parent / "X" / "com.google.Chrome.code_sign_clone" if temp else None
+
+
+def _klone_putzen(fehler: list) -> int:
+    """Kopien älter als KLON_ALTER_S, über Deskriptoren wie `_tmp_putzen`. Andere Namen und fremde Einträge bleiben."""
+    ordner = _klon_ordner()
+    if ordner is None:
+        return 0
+    try:
+        kfd = os.open(str(ordner), _ORDNER_OEFFNEN)
+    except FileNotFoundError:
+        return 0
+    except OSError as e:
+        fehler.append(f"chrome-kopien: {type(e).__name__}")
+        return 0
+    n, ende = 0, time.monotonic() + KLON_ZEIT_S
+    try:
+        with os.scandir(kfd) as it:
+            namen = sorted(e.name for e in it if KLON_NAME.fullmatch(e.name))
+        for name in namen:
+            if time.monotonic() >= ende:
+                print("chrome-kopien: Zeitgrenze, Rest beim nächsten Lauf")
+                break
+            try:
+                st = os.stat(name, dir_fd=kfd, follow_symlinks=False)
+                if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid()
+                        or time.time() - st.st_mtime <= KLON_ALTER_S):
+                    continue
+                _weg_relativ(kfd, name, st)
+                n += 1
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                fehler.append(f"chrome-kopien/{name}: {type(e).__name__}")
+    finally:
+        os.close(kfd)
+    return n
+
+
 def cmd_aufraeumen(_args):
     """Läufe und Arbeitsbereiche nach AUFRAEUMEN_TAGE ohne Nutzung, Caches nach CACHE_TAGE. Liegen die übrigen
     Arbeitsbereiche zusammen über STUDIO_CI_WS_GB (Vorgabe WS_GRENZE_GB_VORGABE), gehen die am längsten ungenutzten,
     bis die Grenze hält, nie einer aus den letzten WS_SCHONFRIST_S. Danach verwaiste Sperrdateien der Arbeitsbereiche
-    und alte Reste in CI/tmp (#6698). Ein Fehler beim Löschen endet mit rc 1."""
+    und alte Reste in CI/tmp (#6698), zuletzt alte Chrome-Kopien (#8184). Ein Fehler beim Löschen endet mit rc 1."""
     ensure_dirs()                                   # bricht ab, wenn ci, ws oder ws-genutzt ein Link ist (#37 M2)
     now = time.time()
     n = 0
@@ -2450,6 +2528,7 @@ def cmd_aufraeumen(_args):
     n += _sperren_putzen(alt, fehler)               # vor _marken_putzen: dort gehen die Marken ohne Arbeitsbereich
     n += _tmp_putzen(alt, fehler)
     _marken_putzen(fehler)
+    n += _klone_putzen(fehler)
     print(f"aufgeräumt: {n}")
     print(json.dumps({"ws_gb": None if gesamt is None else round(gesamt / 1e9, 2),
                       "grenze_gb": round(grenze / 1e9, 2), "fehler": len(fehler)}))
