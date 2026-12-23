@@ -572,8 +572,9 @@ Auslagern auf mac, wenn zwei Suiten gleichzeitig liefen.
   - `kein-xdg` bleibt. Ist `~/ci/tmp` kein Ordner, wird dort nichts gelöscht (rc 1).
 - **Chrome-Kopien (#8184, nur macOS):** Google Chrome legt bei jedem Start eine Kopie von sich unter
   `…/X/com.google.Chrome.code_sign_clone` ab. Endet Chrome hart, bleibt sie liegen (am 23.12.2026 rund 5.600). Kopien
-  älter als 24 Stunden gehen, höchstens 200 je Lauf und höchstens 10 Minuten, damit `fseventsd` nicht anwächst. Der Rest
-  folgt im nächsten Lauf.
+  älter als 24 Stunden gehen, höchstens 200 je Lauf und höchstens 10 Minuten, damit `fseventsd` nicht anwächst. Gezählt
+  werden Versuche, die Frist gilt vor jedem einzelnen Löschen. Eine angefangene Kopie geht im nächsten Lauf weiter; war
+  ihre oberste Ebene schon berührt, ist ihre mtime neu, und sie geht erst nach 24 Stunden.
 - **Sperrdatei je Lauf:** `Lock` öffnet ohne Linkfolge, ohne Kürzen und ohne Warten an einer FIFO. Es nimmt
   nur eine eigene reguläre Datei an. Ein Link, eine FIFO oder ein Hardlink bricht ab. Hat der Aufräumer die
   Datei entfernt, während ein Lauf wartet, sperrt der Lauf nach dem `flock` die neue Datei.

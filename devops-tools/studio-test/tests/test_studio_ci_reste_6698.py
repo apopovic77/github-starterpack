@@ -422,6 +422,60 @@ def test_chrome_kopien_frist_gilt_auch_mitten_im_baum(ci, klone, monkeypatch, ca
     assert "Grenze des Laufs" in capsys.readouterr().out
 
 
+def test_chrome_kopien_frist_gilt_vor_rmdir_auf_dem_rueckweg(ci, klone, monkeypatch, capsys):
+    """43909 M2: Lief die Frist beim letzten unlink ab, gingen auf dem Rückweg noch alle Ordner."""
+    kopie = klone("code_sign_clone.AAAAAA", 2 * TAG)            # eine Datei, drei Ordner
+    uhr = {"t": 0.0}
+    monkeypatch.setattr(ci.time, "monotonic", lambda: uhr["t"])
+    monkeypatch.setattr(ci, "KLON_ZEIT_S", 5)
+    echt = os.unlink
+
+    def unlink(*a, **k):
+        echt(*a, **k)
+        uhr["t"] = 9.0
+    monkeypatch.setattr(ci.os, "unlink", unlink)
+    assert ci.cmd_aufraeumen([]) == 0
+    assert (kopie / "Google Chrome.app" / "Contents").is_dir()
+    assert not (kopie / "Google Chrome.app" / "Contents" / "x").exists()
+
+
+def test_chrome_kopien_frist_gilt_beim_einsammeln(ci, klone, monkeypatch):
+    kopie = klone("code_sign_clone.AAAAAA", 2 * TAG)
+    for i in range(5):
+        (kopie / f"d{i}").write_text("x")
+    _alt(kopie, 2 * TAG)
+    uhr = {"t": 0.0}
+    monkeypatch.setattr(ci.time, "monotonic", lambda: uhr["t"])
+    monkeypatch.setattr(ci, "KLON_ZEIT_S", 5)
+    echt, gelesen = os.scandir, []
+
+    class Langsam:
+        def __init__(self, it):
+            self._it = it
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self._it.close()
+
+        def __iter__(self):
+            for e in self._it:
+                uhr["t"] += 3.0
+                gelesen.append(e.name)
+                yield e
+    basis = kopie.stat()
+
+    def scandir(ziel="."):
+        it = echt(ziel)
+        if isinstance(ziel, int) and os.fstat(ziel).st_ino == basis.st_ino:
+            return Langsam(it)
+        return it
+    monkeypatch.setattr(ci.os, "scandir", scandir)
+    assert ci.cmd_aufraeumen([]) == 0
+    assert len(gelesen) == 2 and len(list(kopie.iterdir())) == 6      # nichts gelöscht, Lesen abgebrochen
+
+
 def test_lesefehler_in_tmp_raeumt_den_rest(ci, monkeypatch, capsys):
     kaputt = _tmp(ci) / "20261201-000000-aaaaa1"
     kaputt.mkdir()

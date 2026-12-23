@@ -35,6 +35,11 @@ def ci(tmp_path, monkeypatch):
     if hasattr(m, "GENUTZT"):                    # ältere Fassung (Gegenprobe) mit fester Konstante
         monkeypatch.setattr(m, "GENUTZT", home / "ci" / "ws-genutzt")
     monkeypatch.delenv("STUDIO_CI_WS_GB", raising=False)
+
+    def verboten(*a, **k):                       # #8274: ein Aufräumtest schickt nie ein echtes Signal
+        raise AssertionError("Aufräumtest wollte ein echtes Signal schicken")
+    monkeypatch.setattr(m.os, "kill", verboten)
+    monkeypatch.setattr(m.os, "killpg", verboten)
     if hasattr(m, "_klon_ordner"):               # nie der echte Chrome-Ordner auf studio (#8184)
         monkeypatch.setattr(m, "_klon_ordner", lambda: None)
     m.ensure_dirs()
