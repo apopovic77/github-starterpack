@@ -2310,9 +2310,10 @@ _ORDNER_OEFFNEN = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 def _eigenen_oeffnen(dfd: int, name: str, st) -> int:
     """Ordner `name` in `dfd` öffnen. Tests legen absichtlich Ordner mit Modus 000 oder 300 an; bis #8184 blieben sie
     stehen, und das Aufräumen endete jede Nacht mit rc 1. Fehlt nur das Recht und gehört der geprüfte Ordner (`st`) dem
-    Benutzer selbst, bekommt er u+rwx. Nie über einen Link: Linux bindet ihn mit O_PATH, macOS ändert mit
-    AT_SYMLINK_NOFOLLOW im gebundenen Ordner `dfd`. Der Aufrufer vergleicht danach Gerät und Inode; ein ausgetauschter
-    Ordner wird nicht geleert. Fremde Ordner bleiben stehen: PermissionError."""
+    Benutzer selbst, bekommt er u+rwx, und zwar nur genau dieser Ordner, nie das, was inzwischen unter dem Namen liegt:
+    Linux bindet ihn mit O_PATH, macOS spricht ihn über Gerät und Inode an (`/.vol/<dev>/<ino>`, geprobt 23.12.2026 mit
+    Modus 000, 100 und 300). Der Aufrufer vergleicht danach Gerät und Inode; ein ausgetauschter Ordner wird nicht
+    geleert. Fremde Ordner bleiben stehen: PermissionError."""
     try:
         return os.open(name, _ORDNER_OEFFNEN, dir_fd=dfd)
     except PermissionError:
@@ -2328,7 +2329,7 @@ def _eigenen_oeffnen(dfd: int, name: str, st) -> int:
         finally:
             os.close(pfd)
     else:
-        os.chmod(name, stat.S_IRWXU, dir_fd=dfd, follow_symlinks=False)
+        os.chmod(f"/.vol/{st.st_dev}/{st.st_ino}", stat.S_IRWXU)
     return os.open(name, _ORDNER_OEFFNEN, dir_fd=dfd)
 
 

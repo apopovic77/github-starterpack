@@ -352,6 +352,42 @@ def klone(ci, tmp_path, monkeypatch):
     return neu
 
 
+def test_ohne_o_path_aendert_chmod_nur_den_geprueften_ordner(ci, tmp_path, monkeypatch):
+    """43917: macOS hat kein O_PATH. Früher ging chmod über den Namen, dort konnte inzwischen eine Datei liegen.
+    `/.vol/<dev>/<ino>` gibt es nur auf macOS, deshalb löst der Test es hier selbst auf."""
+    monkeypatch.delattr(ci.os, "O_PATH", raising=False)
+    gesperrt = tmp_path / "x"
+    gesperrt.mkdir()
+    gesperrt.chmod(0)
+    st = os.lstat(gesperrt)
+    beiseite = tmp_path / "x-alt"
+    gesperrt.rename(beiseite)
+    gesperrt.write_text("eine andere Datei")
+    gesperrt.chmod(0o640)
+    echt_chmod, echt_open, ziele = os.chmod, os.open, []
+
+    def chmod(pfad, modus, **k):
+        ziele.append(str(pfad))
+        assert str(pfad) == f"/.vol/{st.st_dev}/{st.st_ino}"
+        echt_chmod(beiseite, modus)
+
+    def oeffnen(name, flags, *a, **k):
+        if len(ziele) == 0 and name == "x":
+            raise PermissionError(13, "kein Leserecht")
+        return echt_open(name, flags, *a, **k)
+    dfd = echt_open(str(tmp_path), os.O_RDONLY)
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(ci.os, "chmod", chmod)
+            mp.setattr(ci.os, "open", oeffnen)
+            with pytest.raises(OSError):                # unter dem Namen liegt kein Ordner mehr
+                ci._eigenen_oeffnen(dfd, "x", st)
+    finally:
+        os.close(dfd)
+    assert len(ziele) == 1
+    assert stat.S_IMODE(os.lstat(gesperrt).st_mode) == 0o640 and stat.S_IMODE(os.lstat(beiseite).st_mode) == 0o700
+
+
 def test_mit_umgebogenem_home_nie_der_echte_chrome_ordner(ci, monkeypatch, tmp_path):
     """Fund Cloud-worker2: confstr liefert den Temp-Ordner des Benutzers, auch wenn ein Test HOME umsetzt. Der Aufräumtest
     hätte auf studio die echten Kopien gelöscht."""
