@@ -38,6 +38,16 @@ def ci(tmp_path, monkeypatch):
     monkeypatch.delenv("STUDIO_CI_WS_GB", raising=False)
     m.ensure_dirs()
     (m.CI / "tmp").mkdir()
+
+    # #8274: Ein Aufräumtest beendet nie echte Prozesse. Am 23.12.2026 lief hier eine Regel mit der echten Prozessliste
+    # und beendete am Kern den tmux-Server und alle älteren Dienste von alex.
+    def verboten(*a, **k):
+        raise AssertionError("Aufräumtest wollte ein echtes Signal schicken")
+    monkeypatch.setattr(m.os, "kill", verboten)
+    monkeypatch.setattr(m.os, "killpg", verboten)
+    if hasattr(m, "_klon_ordner"):                   # nie der echte Chrome-Ordner; `klone` setzt einen eigenen
+        monkeypatch.setattr(m, "_klon_ordner_echt", m._klon_ordner, raising=False)
+        monkeypatch.setattr(m, "_klon_ordner", lambda: None)
     yield m
     for wurzel, ordner, _ in os.walk(home):          # Gegenprobe: alte Fassung lässt geschützte Ordner stehen
         for name in ordner:
@@ -272,26 +282,234 @@ def test_schreibgeschuetzte_testreste_gehen(ci):
     assert not alt.exists()
 
 
-def test_unlesbarer_ordner_bleibt_ohne_chmod_am_namen(ci, monkeypatch, capsys):
-    """Ein Ordner mit Modus 000 lässt sich nicht als Deskriptor binden: Er bleibt stehen und wird gemeldet. Rechte
-    ändert der Aufräumer nur per fchmod am gebundenen Ordner, nie per chmod am Namen (ReviewCodex 30752 M2b)."""
-    if os.geteuid() == 0:
-        pytest.skip("root liest auch Modus 000")
+@pytest.mark.skipif(os.geteuid() == 0, reason="root liest auch Modus 000")
+@pytest.mark.parametrize("modus", [0, 0o300, 0o400, 0o100])
+def test_eigener_ordner_ohne_leserecht_geht(ci, modus):
+    """#8184: Tests legen absichtlich Ordner mit Modus 000 bzw. 300 an. Bis dahin blieben sie stehen (#6698 M2b), und das
+    Aufräumen endete jede Nacht mit rc 1; ein echter Fehler fiel nicht auf."""
+    alt = _tmp(ci) / "20261201-000000-ffffff"
+    gesperrt = alt / "bots" / "U-777"
+    gesperrt.mkdir(parents=True)
+    (gesperrt / "g.txt").write_text("x")
+    os.chmod(gesperrt, modus)
+    _alt(alt, 10 * TAG)
+    assert ci.cmd_aufraeumen([]) == 0
+    assert not alt.exists() and _beiseite(ci) == []
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root liest auch Modus 000")
+def test_unlesbarer_ordner_eines_anderen_bleibt(ci, monkeypatch, capsys):
     alt = _tmp(ci) / "20261201-000000-ffffff"
     gesperrt = alt / "gesperrt"
     gesperrt.mkdir(parents=True)
-    (gesperrt / "g.txt").write_text("x")
     os.chmod(gesperrt, 0)
     _alt(alt, 10 * TAG)
-    aufrufe = []
+    echt = os.geteuid()
     with monkeypatch.context() as mp:
-        mp.setattr(ci.os, "chmod", lambda *a, **k: aufrufe.append(a))
+        mp.setattr(ci.os, "geteuid", lambda: echt + 1)                 # der Ordner gehört dann nicht „mir“
         rc = ci.cmd_aufraeumen([])
-    assert rc == 1 and not aufrufe
-    [rest] = _beiseite(ci)                           # beiseitegelegt, Inhalt unberührt
+    assert rc == 1
+    [rest] = _beiseite(ci)
+    assert stat.S_IMODE((rest / "gesperrt").stat().st_mode) == 0
+    assert "PermissionError" in capsys.readouterr().err
     os.chmod(rest / "gesperrt", stat.S_IRWXU)
-    assert (rest / "gesperrt" / "g.txt").read_text() == "x"
-    assert f"tmp/20261201-000000-ffffff (liegt unter tmp/{rest.name}): PermissionError" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root liest auch Modus 000")
+def test_verweis_statt_gesperrtem_ordner_aendert_kein_ziel(ci, tmp_path):
+    """Wird der geprüfte Ordner vor dem Ändern der Rechte gegen einen Verweis getauscht, bleibt das Ziel, wie es ist."""
+    ziel = tmp_path / "ziel"
+    ziel.mkdir()
+    os.chmod(ziel, 0o500)
+    eltern = _tmp(ci) / "eltern"
+    (eltern / "g").mkdir(parents=True)
+    st = os.lstat(eltern / "g")
+    (eltern / "g").rmdir()
+    (eltern / "g").symlink_to(ziel)
+    dfd = os.open(eltern, os.O_RDONLY)
+    try:
+        with pytest.raises(OSError):
+            ci._weg_relativ(dfd, "g", st)
+    finally:
+        os.close(dfd)
+    assert stat.S_IMODE(ziel.stat().st_mode) == 0o500
+
+
+# ── Chrome-Kopien (#8184) ─────────────────────────────────────────────────────────
+
+@pytest.fixture
+def klone(ci, tmp_path, monkeypatch):
+    ordner = tmp_path / "X" / "com.google.Chrome.code_sign_clone"
+    ordner.mkdir(parents=True)
+    monkeypatch.setattr(ci, "_klon_ordner", lambda: ordner)
+
+    def neu(name, alter):
+        d = ordner / name
+        (d / "Google Chrome.app" / "Contents").mkdir(parents=True)
+        (d / "Google Chrome.app" / "Contents" / "x").write_text("x")
+        _alt(d, alter)
+        return d
+    return neu
+
+
+def test_ohne_o_path_aendert_chmod_nur_den_geprueften_ordner(ci, tmp_path, monkeypatch):
+    """43917: macOS hat kein O_PATH. Früher ging chmod über den Namen, dort konnte inzwischen eine Datei liegen.
+    `/.vol/<dev>/<ino>` gibt es nur auf macOS, deshalb löst der Test es hier selbst auf."""
+    monkeypatch.delattr(ci.os, "O_PATH", raising=False)
+    gesperrt = tmp_path / "x"
+    gesperrt.mkdir()
+    gesperrt.chmod(0)
+    st = os.lstat(gesperrt)
+    beiseite = tmp_path / "x-alt"
+    gesperrt.rename(beiseite)
+    gesperrt.write_text("eine andere Datei")
+    gesperrt.chmod(0o640)
+    echt_chmod, echt_open, ziele = os.chmod, os.open, []
+
+    def chmod(pfad, modus, **k):
+        ziele.append(str(pfad))
+        assert str(pfad) == f"/.vol/{st.st_dev}/{st.st_ino}"
+        echt_chmod(beiseite, modus)
+
+    def oeffnen(name, flags, *a, **k):
+        if len(ziele) == 0 and name == "x":
+            raise PermissionError(13, "kein Leserecht")
+        return echt_open(name, flags, *a, **k)
+    dfd = echt_open(str(tmp_path), os.O_RDONLY)
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(ci.os, "chmod", chmod)
+            mp.setattr(ci.os, "open", oeffnen)
+            with pytest.raises(OSError):                # unter dem Namen liegt kein Ordner mehr
+                ci._eigenen_oeffnen(dfd, "x", st)
+    finally:
+        os.close(dfd)
+    assert len(ziele) == 1
+    assert stat.S_IMODE(os.lstat(gesperrt).st_mode) == 0o640 and stat.S_IMODE(os.lstat(beiseite).st_mode) == 0o700
+
+
+def test_mit_umgebogenem_home_nie_der_echte_chrome_ordner(ci, monkeypatch, tmp_path):
+    """Fund Cloud-worker2: confstr liefert den Temp-Ordner des Benutzers, auch wenn ein Test HOME umsetzt. Der Aufräumtest
+    hätte auf studio die echten Kopien gelöscht."""
+    import types
+    monkeypatch.setattr(ci.sys, "platform", "darwin")
+    monkeypatch.setattr(ci.os, "confstr", lambda n: str(tmp_path / "echt" / "T"))
+    monkeypatch.setattr(ci, "HOME", tmp_path / "test-heim")
+    monkeypatch.setattr(ci.pwd, "getpwuid", lambda u: types.SimpleNamespace(pw_dir=str(tmp_path / "heim")))
+    assert ci._klon_ordner_echt() is None
+    monkeypatch.setattr(ci, "HOME", tmp_path / "heim")
+    assert ci._klon_ordner_echt() == tmp_path / "echt" / "X" / "com.google.Chrome.code_sign_clone"
+
+
+def test_alte_chrome_kopien_gehen_frische_und_fremde_bleiben(ci, klone, tmp_path, capsys):
+    alt, frisch = klone("code_sign_clone.H9WdtH", 2 * TAG), klone("code_sign_clone.rX8pbR", TAG / 2)
+    andere = klone("etwas-anderes", 9 * TAG)
+    ziel = tmp_path / "ziel"
+    ziel.mkdir()
+    verweis = alt.parent / "code_sign_clone.aaaaaa"
+    verweis.symlink_to(ziel)
+    _alt(verweis, 9 * TAG)
+    assert ci.cmd_aufraeumen([]) == 0
+    assert not alt.exists() and frisch.exists() and andere.exists() and verweis.is_symlink() and ziel.exists()
+    assert "aufgeräumt: 1" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("grenze, wert, bleiben", [("KLON_ZEIT_S", 0, 3), ("KLON_HOECHSTENS", 2, 1)])
+def test_chrome_kopien_enden_an_der_grenze_des_laufs(ci, klone, monkeypatch, capsys, grenze, wert, bleiben):
+    kopien = [klone(f"code_sign_clone.AAAAA{i}", 2 * TAG) for i in range(3)]
+    monkeypatch.setattr(ci, grenze, wert)
+    assert ci.cmd_aufraeumen([]) == 0
+    assert sum(k.exists() for k in kopien) == bleiben and "Grenze des Laufs" in capsys.readouterr().out
+
+
+def test_chrome_kopien_gescheiterte_versuche_zaehlen_mit(ci, klone, monkeypatch, capsys):
+    """Zweitprüfung Cloud-worker2: Gezählt wurden nur Erfolge, bei lauter Fehlern lief der Aufräumer durch alle Kopien."""
+    for i in range(4):
+        klone(f"code_sign_clone.AAAAA{i}", 2 * TAG)
+    monkeypatch.setattr(ci, "KLON_HOECHSTENS", 2)
+    versucht = []
+
+    def scheitert(dfd, name, st, frist=None):
+        versucht.append(name)
+        raise PermissionError(13, "nein")
+    monkeypatch.setattr(ci, "_weg_relativ", scheitert)
+    assert ci.cmd_aufraeumen([]) == 1
+    assert len(versucht) == 2 and "Grenze des Laufs" in capsys.readouterr().out
+
+
+def test_chrome_kopien_frist_gilt_auch_mitten_im_baum(ci, klone, monkeypatch, capsys):
+    kopie = klone("code_sign_clone.AAAAAA", 2 * TAG)
+    for i in range(20):
+        (kopie / f"datei{i:02}").write_text("x")
+    _alt(kopie, 2 * TAG)
+    zweite = klone("code_sign_clone.BBBBBB", 2 * TAG)
+    uhr = {"t": 0.0}
+    monkeypatch.setattr(ci.time, "monotonic", lambda: uhr["t"])
+    monkeypatch.setattr(ci, "KLON_ZEIT_S", 5)
+    echt = os.unlink
+
+    def unlink(*a, **k):
+        uhr["t"] += 1.0                             # jede Datei dauert eine Sekunde
+        return echt(*a, **k)
+    monkeypatch.setattr(ci.os, "unlink", unlink)
+    assert ci.cmd_aufraeumen([]) == 0               # Zeitgrenze ist kein Fehler
+    uebrig = sum(1 for _, _, d in os.walk(kopie) for _ in d)
+    assert kopie.exists() and uebrig == 21 - 5 and zweite.exists()
+    assert "Grenze des Laufs" in capsys.readouterr().out
+
+
+def test_chrome_kopien_frist_gilt_vor_rmdir_auf_dem_rueckweg(ci, klone, monkeypatch, capsys):
+    """43909 M2: Lief die Frist beim letzten unlink ab, gingen auf dem Rückweg noch alle Ordner."""
+    kopie = klone("code_sign_clone.AAAAAA", 2 * TAG)            # eine Datei, drei Ordner
+    uhr = {"t": 0.0}
+    monkeypatch.setattr(ci.time, "monotonic", lambda: uhr["t"])
+    monkeypatch.setattr(ci, "KLON_ZEIT_S", 5)
+    echt = os.unlink
+
+    def unlink(*a, **k):
+        echt(*a, **k)
+        uhr["t"] = 9.0
+    monkeypatch.setattr(ci.os, "unlink", unlink)
+    assert ci.cmd_aufraeumen([]) == 0
+    assert (kopie / "Google Chrome.app" / "Contents").is_dir()
+    assert not (kopie / "Google Chrome.app" / "Contents" / "x").exists()
+
+
+def test_chrome_kopien_frist_gilt_beim_einsammeln(ci, klone, monkeypatch):
+    kopie = klone("code_sign_clone.AAAAAA", 2 * TAG)
+    for i in range(5):
+        (kopie / f"d{i}").write_text("x")
+    _alt(kopie, 2 * TAG)
+    uhr = {"t": 0.0}
+    monkeypatch.setattr(ci.time, "monotonic", lambda: uhr["t"])
+    monkeypatch.setattr(ci, "KLON_ZEIT_S", 5)
+    echt, gelesen = os.scandir, []
+
+    class Langsam:
+        def __init__(self, it):
+            self._it = it
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self._it.close()
+
+        def __iter__(self):
+            for e in self._it:
+                uhr["t"] += 3.0
+                gelesen.append(e.name)
+                yield e
+    basis = kopie.stat()
+
+    def scandir(ziel="."):
+        it = echt(ziel)
+        if isinstance(ziel, int) and os.fstat(ziel).st_ino == basis.st_ino:
+            return Langsam(it)
+        return it
+    monkeypatch.setattr(ci.os, "scandir", scandir)
+    assert ci.cmd_aufraeumen([]) == 0
+    assert len(gelesen) == 2 and len(list(kopie.iterdir())) == 6      # nichts gelöscht, Lesen abgebrochen
 
 
 def test_lesefehler_in_tmp_raeumt_den_rest(ci, monkeypatch, capsys):
