@@ -2435,8 +2435,9 @@ KLON_ZEIT_S = 10 * 60           # beides schont fseventsd: Bei Millionen Dateiä
 def _klon_ordner():
     """Ordner, in den Google Chrome auf macOS bei jedem Start eine Kopie von sich legt (`…/X/com.google.Chrome.
     code_sign_clone`, neben dem Temp-Ordner des Benutzers). Beendet ein Test Chrome hart, bleibt sie liegen; bis zum
-    23.12.2026 waren es 5.592 mit je rund 1.600 Einträgen."""
-    if sys.platform != "darwin":
+    23.12.2026 waren es 5.592 mit je rund 1.600 Einträgen. Der Temp-Ordner hängt am Benutzer, nicht an HOME. Ein Lauf mit
+    umgebogenem HOME (Tests) bekommt deshalb None, sonst löschte er die echten Kopien."""
+    if sys.platform != "darwin" or HOME.resolve() != Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve():
         return None
     temp = os.confstr(65537)                        # _CS_DARWIN_USER_TEMP_DIR
     return Path(temp).parent / "X" / "com.google.Chrome.code_sign_clone" if temp else None

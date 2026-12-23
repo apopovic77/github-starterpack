@@ -35,6 +35,8 @@ def ci(tmp_path, monkeypatch):
     if hasattr(m, "GENUTZT"):                    # ältere Fassung (Gegenprobe) mit fester Konstante
         monkeypatch.setattr(m, "GENUTZT", home / "ci" / "ws-genutzt")
     monkeypatch.delenv("STUDIO_CI_WS_GB", raising=False)
+    if hasattr(m, "_klon_ordner"):               # nie der echte Chrome-Ordner auf studio (#8184)
+        monkeypatch.setattr(m, "_klon_ordner", lambda: None)
     m.ensure_dirs()
     _marken(m).mkdir(parents=True, exist_ok=True)
     return m

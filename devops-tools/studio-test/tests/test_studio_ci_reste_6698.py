@@ -45,6 +45,9 @@ def ci(tmp_path, monkeypatch):
         raise AssertionError("Aufräumtest wollte ein echtes Signal schicken")
     monkeypatch.setattr(m.os, "kill", verboten)
     monkeypatch.setattr(m.os, "killpg", verboten)
+    if hasattr(m, "_klon_ordner"):                   # nie der echte Chrome-Ordner; `klone` setzt einen eigenen
+        monkeypatch.setattr(m, "_klon_ordner_echt", m._klon_ordner, raising=False)
+        monkeypatch.setattr(m, "_klon_ordner", lambda: None)
     yield m
     for wurzel, ordner, _ in os.walk(home):          # Gegenprobe: alte Fassung lässt geschützte Ordner stehen
         for name in ordner:
@@ -347,6 +350,19 @@ def klone(ci, tmp_path, monkeypatch):
         _alt(d, alter)
         return d
     return neu
+
+
+def test_mit_umgebogenem_home_nie_der_echte_chrome_ordner(ci, monkeypatch, tmp_path):
+    """Fund Cloud-worker2: confstr liefert den Temp-Ordner des Benutzers, auch wenn ein Test HOME umsetzt. Der Aufräumtest
+    hätte auf studio die echten Kopien gelöscht."""
+    import types
+    monkeypatch.setattr(ci.sys, "platform", "darwin")
+    monkeypatch.setattr(ci.os, "confstr", lambda n: str(tmp_path / "echt" / "T"))
+    monkeypatch.setattr(ci, "HOME", tmp_path / "test-heim")
+    monkeypatch.setattr(ci.pwd, "getpwuid", lambda u: types.SimpleNamespace(pw_dir=str(tmp_path / "heim")))
+    assert ci._klon_ordner_echt() is None
+    monkeypatch.setattr(ci, "HOME", tmp_path / "heim")
+    assert ci._klon_ordner_echt() == tmp_path / "echt" / "X" / "com.google.Chrome.code_sign_clone"
 
 
 def test_alte_chrome_kopien_gehen_frische_und_fremde_bleiben(ci, klone, tmp_path, capsys):
