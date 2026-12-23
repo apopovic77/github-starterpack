@@ -613,6 +613,27 @@ _SCHUTZ_SKRIPT = (
     'exec unshare --user --map-user="$u" --map-group="$g" --mount -- "$@"')
 
 
+# #8274: Lokale Laeufe sehen nur ihre eigenen Prozesse. Am 23.12.2026 beendete ein Test am Kern mit der echten
+# Prozessliste den tmux-Server aller Agenten und die aelteren Dienste von alex. Das hier ist Prozess 1 des Laufs: startet
+# den Befehl, raeumt verwaiste Kinder weg (sonst gelten sie Tests als lebend) und gibt dessen Exit weiter.
+_ERSTER_PROZESS = (
+    'import os, signal, sys\n'
+    'kind = os.fork()\n'
+    'if kind == 0:\n'
+    '    for s in (signal.SIGPIPE, signal.SIGXFSZ):\n'
+    '        signal.signal(s, signal.SIG_DFL)\n'           # Python ignoriert sie, das erbte sonst der Befehl
+    '    try:\n'
+    '        os.execvp(sys.argv[1], sys.argv[1:])\n'
+    '    except OSError as fehler:\n'
+    '        print(f"studio-test: {sys.argv[1]}: {fehler.strerror}", file=sys.stderr, flush=True)\n'
+    '        os._exit(127)\n'
+    'while True:\n'
+    '    pid, status = os.wait()\n'
+    '    if pid == kind:\n'
+    '        rc = os.waitstatus_to_exitcode(status)\n'
+    '        os._exit(rc if rc >= 0 else 128 - rc)\n')
+
+
 def schutz_ordner(root: Path, wurzeln=None, extra=None, arbeitsordner=None):
     """Datenordner, die dieser Lauf beschreiben koennte: jedes Verzeichnis direkt unter den Wurzeln, in das der Aufrufer
     schreiben darf, dazu die Agenten-Homes. Ohne Verweise; ohne den Ordner, in dem das Repo selbst liegt."""
@@ -653,13 +674,13 @@ def schutz_ordner(root: Path, wurzeln=None, extra=None, arbeitsordner=None):
 
 
 def abschotten(cmd, ordner):
-    """cmd in eigenem Benutzer- und Einhaenge-Namensraum: jeder Ordner aus `ordner` ist dort ein leeres, nur lesbares
-    tmpfs. Ohne root (unshare). Scheitert das Einhaengen, endet der Lauf mit SCHUTZ_RC, bevor cmd startet."""
-    if not ordner:
-        return list(cmd)
-    return (["unshare", "--user", "--map-root-user", "--mount", "--propagation", "private", "--",
+    """cmd in eigenem Benutzer-, Einhaenge- und Prozess-Namensraum: jeder Ordner aus `ordner` ist dort ein leeres, nur
+    lesbares tmpfs, und es gibt nur die Prozesse des Laufs (#8274). Ohne root (unshare). Scheitert das Einhaengen, endet
+    der Lauf mit SCHUTZ_RC, bevor cmd startet. Stirbt unshare, endet der ganze Lauf (--kill-child)."""
+    return (["unshare", "--user", "--map-root-user", "--mount", "--propagation", "private",
+             "--pid", "--fork", "--kill-child", "--mount-proc", "--",
              "sh", "-c", _SCHUTZ_SKRIPT, "studio-test-schutz", str(os.getuid()), str(os.getgid())]
-            + [str(o) for o in ordner] + ["--"] + list(cmd))
+            + [str(o) for o in ordner] + ["--", sys.executable, "-I", "-S", "-c", _ERSTER_PROZESS] + list(cmd))
 
 
 def mit_datenordner(env, tmp: str):
@@ -693,10 +714,10 @@ def _run_local_linux(root: Path, conf, extra, timeout, platz):
         # fehlen dann (ModuleNotFoundError erst beim Import). Das soll vorne stehen, nicht erst in acht Teilen.
         say("kein venv im Repo (.venv/venv): lokal mit dem System-Python, Pakete wie in Produktion gibt es hier nicht")
     ordner = schutz_ordner(root, arbeitsordner=wd)
-    if ordner and subprocess.run(abschotten(["true"], ordner), capture_output=True).returncode != 0:
-        say("Datenordner lassen sich nicht abschotten (unshare), Lauf nicht gestartet (#7325)")
+    if subprocess.run(abschotten(["true"], ordner), capture_output=True).returncode != 0:
+        say("Datenordner und Prozesse lassen sich nicht abschotten (unshare), Lauf nicht gestartet (#7325, #8274)")
         return SCHUTZ_RC
-    say(f"{len(ordner)} Datenordner verdeckt (#7325)")
+    say(f"{len(ordner)} Datenordner verdeckt (#7325), nur eigene Prozesse sichtbar (#8274)")
     full = pre + abschotten(innen, ordner)
     if conf["teile"] <= 1:
         # Eigenes TMPDIR je Lauf wie unter macOS und im aufgeteilten Zweig (#5396): Agenten-Panes haben oft keins,
