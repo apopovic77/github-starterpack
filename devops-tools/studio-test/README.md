@@ -600,8 +600,11 @@ Auslagern auf mac, wenn zwei Suiten gleichzeitig liefen.
 
    Warum root-eigen: Tests führen Code des Repos als agentos-ci aus. Gehören `authorized_keys` oder
    das Gate dem Benutzer, könnte ein Test den Zwangsbefehl entfernen.
-4. Aufräumen per launchd, täglich `studio-ci aufraeumen` (heute 04:17 Ortszeit), je für `agentos-ci` und
-   `agentos-release`.
+4. Aufräumen per launchd: die zwei Dateien aus `launchd/` nach `/Library/LaunchDaemons/` (`root:wheel`, 0644), dann
+   `launchctl bootstrap system <datei>`. Seit 23.12.2026 alle drei Stunden (#8184), `agentos-ci` um :17, `agentos-release`
+   um :47 (01, 04 … 22 Uhr Ortszeit), vorher einmal täglich um 04:17 und 04:27. Ein Lauf für `agentos-ci` dauerte bisher rund elf
+   Minuten. `launchctl bootout` bricht einen laufenden Lauf ab, also vorher nachsehen. **Rückweg:** Sicherungen
+   `/Users/alex/agentos-backups/com.arkturian.studio-ci-aufraeumen*.plist.vor-8184-20261223`.
 
 ### Einrichtung auf arkserver (GitHub)
 

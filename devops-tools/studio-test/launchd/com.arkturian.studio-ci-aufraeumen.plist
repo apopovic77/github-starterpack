@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Aus github-starterpack devops-tools/studio-test/launchd (#8184): alle drei Stunden, die zwei Benutzer um 30 min versetzt.
+     Einmal am Tag reichte nicht: Zwischen zwei Laeufen gilt keine Grenze, am 23.12.2026 kamen in sechs Stunden 112
+     Arbeitsbereiche dazu. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.arkturian.studio-ci-aufraeumen</string>
+  <key>UserName</key><string>agentos-ci</string>
+  <key>GroupName</key><string>agentos-ci</string>
+  <key>ProgramArguments</key>
+  <array><string>/Users/agentos-ci/bin/studio-ci</string><string>aufraeumen</string></array>
+  <key>EnvironmentVariables</key>
+  <dict><key>HOME</key><string>/Users/agentos-ci</string><key>PATH</key><string>/usr/bin:/bin</string></dict>
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict><key>Hour</key><integer>1</integer><key>Minute</key><integer>17</integer></dict>
+    <dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>17</integer></dict>
+    <dict><key>Hour</key><integer>7</integer><key>Minute</key><integer>17</integer></dict>
+    <dict><key>Hour</key><integer>10</integer><key>Minute</key><integer>17</integer></dict>
+    <dict><key>Hour</key><integer>13</integer><key>Minute</key><integer>17</integer></dict>
+    <dict><key>Hour</key><integer>16</integer><key>Minute</key><integer>17</integer></dict>
+    <dict><key>Hour</key><integer>19</integer><key>Minute</key><integer>17</integer></dict>
+    <dict><key>Hour</key><integer>22</integer><key>Minute</key><integer>17</integer></dict>
+  </array>
+  <key>Nice</key><integer>10</integer>
+  <key>LowPriorityIO</key><true/>
+  <key>StandardOutPath</key><string>/Users/agentos-ci/ci/aufraeumen.log</string>
+  <key>StandardErrorPath</key><string>/Users/agentos-ci/ci/aufraeumen.log</string>
+</dict>
+</plist>
