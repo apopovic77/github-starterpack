@@ -362,11 +362,12 @@ def test_alte_chrome_kopien_gehen_frische_und_fremde_bleiben(ci, klone, tmp_path
     assert "aufgeräumt: 1" in capsys.readouterr().out
 
 
-def test_chrome_kopien_enden_an_der_zeitgrenze(ci, klone, monkeypatch, capsys):
+@pytest.mark.parametrize("grenze, wert, bleiben", [("KLON_ZEIT_S", 0, 3), ("KLON_HOECHSTENS", 2, 1)])
+def test_chrome_kopien_enden_an_der_grenze_des_laufs(ci, klone, monkeypatch, capsys, grenze, wert, bleiben):
     kopien = [klone(f"code_sign_clone.AAAAA{i}", 2 * TAG) for i in range(3)]
-    monkeypatch.setattr(ci, "KLON_ZEIT_S", 0)
+    monkeypatch.setattr(ci, grenze, wert)
     assert ci.cmd_aufraeumen([]) == 0
-    assert all(k.exists() for k in kopien) and "Zeitgrenze" in capsys.readouterr().out
+    assert sum(k.exists() for k in kopien) == bleiben and "Grenze des Laufs" in capsys.readouterr().out
 
 
 def test_lesefehler_in_tmp_raeumt_den_rest(ci, monkeypatch, capsys):

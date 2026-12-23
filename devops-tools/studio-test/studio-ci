@@ -2428,7 +2428,8 @@ def _tmp_putzen(alt, fehler: list) -> int:
 
 KLON_NAME = re.compile(r"code_sign_clone\.[A-Za-z0-9]{6}")
 KLON_ALTER_S = 86400            # ein Lauf dauert höchstens MAX_TAKT_TIMEOUT
-KLON_ZEIT_S = 45 * 60           # danach ist für diese Nacht Schluss, der Rest folgt in der nächsten
+KLON_HOECHSTENS = 200           # je Lauf, bei acht Läufen am Tag 1.600; neu kommen 50 bis 1.400 (gezählt 8.–23.12.2026)
+KLON_ZEIT_S = 10 * 60           # beides schont fseventsd: Bei Millionen Dateiänderungen wuchs er auf 30 GB (#8184)
 
 
 def _klon_ordner():
@@ -2458,8 +2459,8 @@ def _klone_putzen(fehler: list) -> int:
         with os.scandir(kfd) as it:
             namen = sorted(e.name for e in it if KLON_NAME.fullmatch(e.name))
         for name in namen:
-            if time.monotonic() >= ende:
-                print("chrome-kopien: Zeitgrenze, Rest beim nächsten Lauf")
+            if n >= KLON_HOECHSTENS or time.monotonic() >= ende:
+                print("chrome-kopien: Grenze des Laufs erreicht, Rest beim nächsten")
                 break
             try:
                 st = os.stat(name, dir_fd=kfd, follow_symlinks=False)
