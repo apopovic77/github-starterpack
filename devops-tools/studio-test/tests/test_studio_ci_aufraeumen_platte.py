@@ -156,10 +156,10 @@ def test_verwaiste_marke_geht(ci):
     assert not (_marken(ci) / "weg").exists()
 
 
-def test_cache_bleibt_vierzehn_tage(ci):
+def test_cache_bleibt_sieben_tage(ci):
     jung = ci.CACHE / "venv" / "h1"
     alt = ci.CACHE / "venv" / "h2"
-    for d, s in ((jung, 10 * TAG), (alt, 15 * TAG)):
+    for d, s in ((jung, 6 * TAG), (alt, 8 * TAG)):
         d.mkdir(parents=True)
         _alt(d, s)
     assert ci.cmd_aufraeumen([]) == 0

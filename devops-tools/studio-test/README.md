@@ -554,7 +554,7 @@ Auslagern auf mac, wenn zwei Suiten gleichzeitig liefen.
   Der Arbeitsbereich bekommt einen APFS-Klon (`cp -c`), sofort und ohne Platzbedarf. Lokale
   `file:`-Abhängigkeiten (etwa `vendor/*.tgz`) kommen mit und zählen zum Cache-Schlüssel.
 - `studio-ci aufraeumen` löscht Läufe und Arbeitsbereiche nach 3 Tagen ohne Nutzung, Caches nach
-  14 Tagen. Die Nutzung eines Arbeitsbereichs (Sync oder Lauf) steht als Marke unter `~/ci/ws-genutzt/`,
+  7 Tagen. Die Nutzung eines Arbeitsbereichs (Sync oder Lauf) steht als Marke unter `~/ci/ws-genutzt/`,
   außerhalb des Arbeitsbereichs, weil rsync `--delete` darin aufräumt. Liegen die übrigen Arbeitsbereiche
   zusammen über `STUDIO_CI_WS_GB` (Vorgabe 40), gehen die am längsten ungenutzten, bis die Grenze hält,
   nie einer aus den letzten 2 Stunden. Ein Fehler beim Löschen endet mit rc 1 und steht auf stderr.
@@ -572,9 +572,13 @@ Auslagern auf mac, wenn zwei Suiten gleichzeitig liefen.
   - `kein-xdg` bleibt. Ist `~/ci/tmp` kein Ordner, wird dort nichts gelöscht (rc 1).
 - **Chrome-Kopien (#8184, nur macOS):** Google Chrome legt bei jedem Start eine Kopie von sich unter
   `…/X/com.google.Chrome.code_sign_clone` ab. Endet Chrome hart, bleibt sie liegen (am 23.12.2026 rund 5.600). Kopien
-  älter als 24 Stunden gehen, höchstens 200 je Lauf und höchstens 10 Minuten, damit `fseventsd` nicht anwächst. Gezählt
+  älter als 24 Stunden gehen, höchstens 400 je Lauf und höchstens 10 Minuten, damit `fseventsd` nicht anwächst. Gezählt
   werden Versuche, die Frist gilt vor jedem einzelnen Löschen. Eine angefangene Kopie geht im nächsten Lauf weiter; war
   ihre oberste Ebene schon berührt, ist ihre mtime neu, und sie geht erst nach 24 Stunden.
+- **Absturzberichte von Chrome (#8184, nur macOS):** Stürzt der Test-Browser ab, schreibt Chrome einen Bericht von rund
+  1,6 MB nach `~/Library/Application Support/Google/Chrome/Crashpad`, auch bei umgesetztem HOME. Bis 24.12.2026 waren es
+  7.286 mit 11,4 GB. Berichte älter als 24 Stunden gehen (`.dmp`, `.meta` in `completed`, `new`, `pending`), höchstens
+  60 Sekunden je Lauf. Die Einstellungen daneben und alles andere bleiben.
 - **Sperrdatei je Lauf:** `Lock` öffnet ohne Linkfolge, ohne Kürzen und ohne Warten an einer FIFO. Es nimmt
   nur eine eigene reguläre Datei an. Ein Link, eine FIFO oder ein Hardlink bricht ab. Hat der Aufräumer die
   Datei entfernt, während ein Lauf wartet, sperrt der Lauf nach dem `flock` die neue Datei.
