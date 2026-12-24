@@ -8,6 +8,8 @@ import importlib.machinery
 import importlib.util
 import os
 import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -210,6 +212,31 @@ def test_umgebung_eines_laufenden_laufs_bleibt_auch_mit_alter_zeit(ci, tmp_path,
     assert ci.cmd_aufraeumen([]) == 0 and not venv.exists()
 
 
+def test_sperre_haelt_ueber_exec(ci, tmp_path):
+    """45168: Ohne Aufteilung ersetzt sich der Prozess durch den Testbefehl (auch --kurz und --detach). Dabei gingen die
+    Sperren verloren. Echter Prozess, echter exec; der Befehl fragt die Sperre wie der Aufräumer ab."""
+    venv = tmp_path / "py3.11-abc"
+    venv.mkdir()
+    frage = ("import fcntl,os,sys\nfd=os.open(sys.argv[1],os.O_RDONLY)\n"
+             "try:\n    fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB); print('frei')\nexcept BlockingIOError:\n    print('belegt')\n")
+    start = tmp_path / "start.py"
+    start.write_text(f"""
+import importlib.machinery, importlib.util, os, pathlib, sys
+lader = importlib.machinery.SourceFileLoader("sci", {str(HIER / 'studio-ci')!r})
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader("sci", lader)); lader.exec_module(m)
+m.CI = pathlib.Path({str(tmp_path)!r})
+def vorbereiten(*a):
+    m._cache_nehmen(pathlib.Path({str(venv)!r}))
+    return dict(os.environ)
+m.vorbereiten = vorbereiten
+m.gruppe_rechnen("lauf", {str(tmp_path)!r}, {str(tmp_path)!r}, "none", "1", sys.executable, "-c", {frage!r}, {str(venv)!r})
+""")
+    r = subprocess.run([sys.executable, str(start)], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0 and r.stdout.strip() == "belegt", r.stdout + r.stderr
+    r = subprocess.run([sys.executable, "-c", frage, str(venv)], capture_output=True, text=True, timeout=30)
+    assert r.stdout.strip() == "frei"                    # nach dem Ende des Laufs
+
+
 def test_umgebung_im_bau_bleibt(ci):
     d = ci.CACHE / "venv" / "py3.11-abc"
     d.mkdir(parents=True)
@@ -247,6 +274,21 @@ def test_aufraeumen_wartet_auf_den_takt(ci, monkeypatch, capsys):
     assert alt.exists() and uhr["t"] >= 3600 and "Takt-Suite rechnet noch" in capsys.readouterr().out
     monkeypatch.setattr(ci, "takt_laeuft", lambda: uhr["t"] < 3700)
     assert ci.cmd_aufraeumen([]) == 0 and not alt.exists()
+
+
+@pytest.mark.parametrize("takt_ende, dauer, frei", [(3601.0, 1.8, False), (3600.0, 0.0, False), (3599.0, 1.8, False),
+                                                    (3500.0, 1.8, True), (0.0, 0.0, True)])
+def test_frist_beim_warten_auf_den_takt_gilt_streng(ci, monkeypatch, takt_ende, dauer, frei):
+    """45168: Endete der Takt nach 3601 s, gab die letzte Abfrage nach 3601,8 s das Aufräumen noch frei."""
+    uhr = {"t": 0.0}
+    monkeypatch.setattr(ci.time, "monotonic", lambda: uhr["t"])
+    monkeypatch.setattr(ci.time, "sleep", lambda s: uhr.__setitem__("t", uhr["t"] + s))
+
+    def laeuft():
+        uhr["t"] += dauer
+        return uhr["t"] < takt_ende
+    monkeypatch.setattr(ci, "takt_laeuft", laeuft)
+    assert ci._takt_abwarten() is frei and uhr["t"] <= 3600 + dauer
 
 
 # ---- ReviewCodex zu #37 @ 28384d34: M1 Sperre, M2 keine Linkfolge, M3 continue

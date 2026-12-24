@@ -503,7 +503,7 @@ def test_pins(workdir: Path, extra) -> set:
     return names
 
 
-_CACHES_IN_NUTZUNG: list = []     # Deskriptoren, offen bis zum Ende des Prozesses
+_CACHES_IN_NUTZUNG: list = []     # Deskriptoren, offen bis zum Ende des Laufs, auch über exec (gruppe_rechnen)
 
 
 def _cache_nehmen(d: Path) -> None:
@@ -1990,6 +1990,11 @@ def gruppe_rechnen(run_id, root, workdir, setup, teile, *command, mac=False):
     run_tmp = CI / "tmp" / run_id
     env = vorbereiten(root, workdir, setup, run_tmp, sys.stdout)
     if int(teile) == 1:
+        # exec schließt Deskriptoren, die nicht vererbbar sind, und mit ihnen die Sperren der Umgebung (45168). Das
+        # gestartete Programm hält sie bis zu seinem Ende. Lässt ein Test einen Prozess zurück, der sie geerbt hat, bleibt
+        # die Umgebung stehen, bis er endet.
+        for fd in _CACHES_IN_NUTZUNG:
+            os.set_inheritable(fd, True)
         os.execvpe(command[0], command, env)
     # Auch ein direktes Signal an den Leiter der Teile durchläuft deren Aufräumpfad (#6795).
     abbruch_vorbereiten()
@@ -2552,11 +2557,14 @@ def _takt_abwarten() -> bool:
     """Auf das Ende einer Takt-Suite warten, höchstens AUFRAEUMEN_WARTEN_S. False, wenn sie dann noch rechnet. Beginnt eine
     während des Aufräumens, läuft es weiter; was sie benutzt, schützen die Sperren."""
     ende = time.monotonic() + AUFRAEUMEN_WARTEN_S
-    while takt_laeuft():
-        if time.monotonic() >= ende:
-            return False
-        time.sleep(20)
-    return True
+    while True:
+        rechnet = takt_laeuft()
+        jetzt = time.monotonic()
+        if jetzt >= ende:
+            return False                            # auch wenn er gerade geendet hat: Die Frist gilt streng (45168)
+        if not rechnet:
+            return True
+        time.sleep(min(20, ende - jetzt))
 
 
 def cmd_aufraeumen(_args):
