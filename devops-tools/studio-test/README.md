@@ -695,6 +695,8 @@ Portal-Release (#8317), für kein anderes.
 - **Einrichten, prüfen, Rückweg** (als root auf studio, Ordner `devops-tools/studio-test`):
   `portal-konto.sh einrichten < studio_portal_ed25519.pub`, `portal-konto.sh pruefen`, `portal-konto.sh entfernen`.
   `pruefen` probiert die Sperren auch als das Konto selbst. `entfernen` lässt das Home liegen und zeigt, was darin ist.
+  Es wartet auf laufende Prüfungen (75) und beendet leere SSH-Sitzungen: `studio-test` hält seine Verbindung 15 min offen,
+  und darüber ginge sonst auch ohne Schlüssel noch ein Aufruf. Eingerichtet und Rückweg zuletzt geprobt am 24.12.2026, 18:04Z.
 - **Zugang am Kern:** Schlüssel `~/.ssh/studio_portal_ed25519` von alex, 0600, `~/.ssh/config`:
 
   ```

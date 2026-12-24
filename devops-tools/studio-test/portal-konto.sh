@@ -26,7 +26,8 @@ sperren() {
     "/Users/agentos-release $K $ALLES" "$CI $K $DURCHGANG" "$H agentos-ci $ALLES" "$H agentos-release $ALLES"
 }
 hat_sperre() { ls -lde "$1" 2>/dev/null | grep -qE "^ *[0-9]+: user:$2 deny $3\$"; }
-gibt() { dscl . -read "$1" "$2" >/dev/null 2>&1; }
+gibt() { dscl . -read "$1" "$2" >/dev/null 2>&1; }           # nur fuer den Eintrag selbst: Fehlt bloss das Feld, endet dscl auch mit 0
+hat_passwort() { dscl . -read "/Users/$1" AuthenticationAuthority ShadowHashData 2>/dev/null | grep -qE "^(dsAttrTypeNative:)?(AuthenticationAuthority|ShadowHashData):"; }
 
 einrichten() {
   local pub; read -r pub; printf '%s\n' "$pub" | ssh-keygen -lf /dev/stdin >/dev/null || { echo "kein oeffentlicher Schluessel auf stdin"; exit 2; }
@@ -59,7 +60,7 @@ einrichten() {
 pruefen() {
   local rc=0; soll() { if eval "$2"; then echo "ok    $1"; else echo "FEHLT $1"; rc=1; fi; }
   als() { sudo -n -H -u $K "$@" >/dev/null 2>&1; }
-  soll "Konto $ID, eigene Gruppe, ohne Passwort" '[ "$(id -u $K 2>/dev/null)/$(id -g $K 2>/dev/null)" = $ID/$ID ] && ! gibt /Users/$K AuthenticationAuthority'
+  soll "Konto $ID, eigene Gruppe, ohne Passwort" '[ "$(id -u $K 2>/dev/null)/$(id -g $K 2>/dev/null)" = $ID/$ID ] && ! hat_passwort $K'
   soll "nicht admin, nicht staff" 'gibt /Users/$K UniqueID && ! id -Gn $K | tr " " "\n" | grep -qxE "admin|staff|wheel"'
   soll "Home, .ssh und authorized_keys gehoeren root" '[ "$(stat -f %Su:%Lp "$H" "$H/.ssh" "$H/.ssh/authorized_keys" 2>/dev/null | tr "\n" " ")" = "root:755 root:755 root:644 " ]'
   soll "genau eine Zeile mit Zwangsbefehl" '[ "$(wc -l < "$H/.ssh/authorized_keys")" -eq 1 ] && grep -qF "$ZWANG ssh-ed25519 " "$H/.ssh/authorized_keys"'
@@ -75,12 +76,18 @@ pruefen() {
 }
 
 # Prozesse des Kontos ohne die Hausprozesse, die macOS je Konto dauerhaft laufen laesst (distnoted, lsd, cfprefsd, CoreSimulator ...).
-laeufe() { ps -axo user=,pid=,comm= | awk -v k=$K '$1==k && $3 !~ "^(/System/|/usr/libexec/|/usr/sbin/|/Library/Developer/PrivateFrameworks/)" {print $2, $3}'; }
+# Auch die SSH-Sitzung selbst zaehlt nicht: studio-test haelt seine Verbindung 15 min offen (ControlPersist), ein Lauf darin
+# hat eigene Prozesse.
+laeufe() { ps -axo user=,pid=,comm= | awk -v k=$K '$1==k && $3 !~ "^(/System/|/usr/libexec/|/usr/sbin/|/Library/Developer/PrivateFrameworks/|sshd-session:)" {print $2, $3}'; }
+sitzungen() { ps -axo user=,pid=,comm= | awk -v k=$K '$1==k && $3 ~ "^sshd-session:" {print $2}'; }
 
 entfernen() {
   # Reihenfolge: zuerst der Zugang, dann der Dienst, dann Konto und Sperren.
   rm -f "$H/.ssh/authorized_keys"
-  if [ -n "$(laeufe)" ]; then echo "Es rechnet noch etwas unter $K, der Zugang ist zu. Spaeter noch einmal:"; laeufe; exit 75; fi
+  halt() { [ -z "$(laeufe)" ] || { echo "Es rechnet noch etwas unter $K, neue Anmeldungen gehen nicht mehr. Spaeter noch einmal:"; laeufe; exit 75; }; }
+  halt
+  # Ueber eine offene Verbindung ginge auch ohne Schluessel noch ein Aufruf: leere Sitzungen beenden, dann noch einmal nachsehen.
+  sitzungen | while read -r p; do kill "$p" 2>/dev/null || true; done; sleep 1; halt
   launchctl bootout "system/$JOB" 2>/dev/null || true; rm -f "$PLIST" "$H/.npmrc"
   # Hausprozesse beenden, sonst blieben sie ohne Konto stehen.
   launchctl bootout "user/$ID" 2>/dev/null || true
