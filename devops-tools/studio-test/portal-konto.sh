@@ -74,11 +74,18 @@ pruefen() {
   return $rc
 }
 
+# Prozesse des Kontos ohne die Hausprozesse, die macOS je Konto dauerhaft laufen laesst (distnoted, lsd, cfprefsd, CoreSimulator ...).
+laeufe() { ps -axo user=,pid=,comm= | awk -v k=$K '$1==k && $3 !~ "^(/System/|/usr/libexec/|/usr/sbin/|/Library/Developer/PrivateFrameworks/)" {print $2, $3}'; }
+
 entfernen() {
   # Reihenfolge: zuerst der Zugang, dann der Dienst, dann Konto und Sperren.
   rm -f "$H/.ssh/authorized_keys"
-  if pgrep -u $K >/dev/null 2>&1; then echo "Es laufen noch Prozesse von $K, der Zugang ist zu. Spaeter noch einmal."; exit 75; fi
+  if [ -n "$(laeufe)" ]; then echo "Es rechnet noch etwas unter $K, der Zugang ist zu. Spaeter noch einmal:"; laeufe; exit 75; fi
   launchctl bootout "system/$JOB" 2>/dev/null || true; rm -f "$PLIST" "$H/.npmrc"
+  # Hausprozesse beenden, sonst blieben sie ohne Konto stehen.
+  launchctl bootout "user/$ID" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -U $ID >/dev/null 2>&1 || break; sleep 1; done
+  if pgrep -U $ID >/dev/null 2>&1; then echo "Prozesse von $K enden nicht, das Konto bleibt vorerst:"; ps -U $ID -o pid=,comm=; exit 75; fi
   while read -r ordner konto rechte; do
     [ "$konto" != $K ] || ! hat_sperre "$ordner" "$konto" "$rechte" || chmod -a "user:$konto deny $rechte" "$ordner"
   done < <(sperren)
