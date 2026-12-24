@@ -2,7 +2,10 @@
 
 Anlass: kundenrundgang `tests/test_browser.py` startete auf studio keinen Browser (43 rot, „Executable doesn't exist“).
 Auf studio gab es keinen Playwright-Cache, und HOME ist je Lauf leer. Geprüft wird `vorbereiten` am echten Skript; nur
-die venv, der Git-Index und `subprocess.run` für `playwright install` sind nachgebaut. Kein Netz."""
+die venv, node_modules, der Git-Index und die Aufrufe von `playwright install` sind nachgebaut. Kein Netz.
+
+#8440: Auch Node-Repos bekommen den Browser, und mit der headless-shell steht ihr Pfad in CHROME_BIN. Das installierte
+Google Chrome stürzt auf studio bei jedem Schließen ab."""
 import importlib.machinery
 import importlib.util
 import io
@@ -73,16 +76,34 @@ class _Installation:
         return self.returncode
 
 
-def _install(ci, monkeypatch, rc=0, frist=False):
+def _programm(pfad):
+    pfad.parent.mkdir(parents=True, exist_ok=True)
+    pfad.write_text("")
+    pfad.chmod(0o755)
+
+
+def _install(ci, monkeypatch, rc=0, frist=False, programm=_programm, trocken_rc=0):
     echt = subprocess.Popen
     ci.aufrufe.setdefault("gruppe", [])
     ci.aufrufe.setdefault("killpg", [])
 
     def popen(argv, *a, **k):
-        if list(argv[1:4]) == ["-m", "playwright", "install"]:
+        if "install" in argv and any("playwright" in str(x) for x in argv):
             return _Installation(ci, argv, rc, frist, **k)
         return echt(argv, *a, **k)
 
+    def run(argv, *a, **k):
+        """`playwright install --dry-run chromium-headless-shell`, Ausgabe wie Playwright 1.60."""
+        assert list(argv[-3:]) == ["install", "--dry-run", "chromium-headless-shell"], argv
+        ci.aufrufe.setdefault("trocken", []).append(list(argv))
+        ordner = Path(k["env"]["PLAYWRIGHT_BROWSERS_PATH"]) / "chromium_headless_shell-1223"
+        programm(ordner / "chrome-headless-shell-mac-arm64" / "chrome-headless-shell")
+        aus = f"Chrome Headless Shell 148.0 (playwright chromium-headless-shell v1223)\n  Install location:    {ordner}\n"
+        if trocken_rc == "frist":
+            raise subprocess.TimeoutExpired(argv, k["timeout"])
+        return subprocess.CompletedProcess(argv, trocken_rc, stdout=aus)
+
+    monkeypatch.setattr(ci.subprocess, "run", run)
     monkeypatch.setattr(ci.subprocess, "Popen", popen)
     monkeypatch.setattr(ci.os, "killpg", lambda pid, sig: ci.aufrufe["killpg"].append((pid, sig)))
 
@@ -110,6 +131,7 @@ def test_gueltiger_schluessel_installiert_in_den_cache_des_benutzers(ci, tmp_pat
     # Der Lauf selbst bekommt den Cache, sein HOME bleibt das leere je Lauf.
     assert env["PLAYWRIGHT_BROWSERS_PATH"] == cache and env["HOME"] == str(tmp_path / "lauf" / "home")
     assert "Browser für Playwright bereit" in aus
+    assert env["CHROME_BIN"] == f"{cache}/chromium_headless_shell-1223/chrome-headless-shell-mac-arm64/chrome-headless-shell"
 
 
 def test_mehrere_namen_einmal_und_sortiert(ci, tmp_path, monkeypatch):
@@ -140,8 +162,71 @@ def test_gescheiterte_installation_beendet_den_lauf(ci, tmp_path, monkeypatch, f
     assert ci.aufrufe["killpg"] == ([(_Installation.pid, ci.signal.SIGTERM)] if frist else [])
 
 
-def test_node_liest_den_schluessel_nicht(ci, tmp_path, monkeypatch):
+def _node(ci, monkeypatch, mit_playwright=True):
+    """Nachgebautes `prepare_node`: Marke im Arbeitsbereich, das Paket im Cache wie nach `npm ci`."""
+    def node(workdir, out):
+        (workdir / "node_modules").mkdir(exist_ok=True)
+        (workdir / "node_modules" / ".studio-ci-key").write_text("abc123")
+        if mit_playwright:
+            paket = ci.CACHE / "node" / "abc123" / "node_modules" / "playwright"
+            paket.mkdir(parents=True, exist_ok=True)
+            (paket / "cli.js").write_text("")
+        return {"PATH": f"{workdir}/node_modules/.bin:" + ci.BREW_PATH}
+
+    monkeypatch.setattr(ci, "prepare_node", node)
+
+
+def test_node_bekommt_browser_und_chrome_bin(ci, tmp_path, monkeypatch):
     _install(ci, monkeypatch)
-    monkeypatch.setattr(ci, "prepare_node", lambda workdir, out: {})
-    env, _ = _vorbereiten(ci, tmp_path, _repo(tmp_path, "TEST_BROWSER=chromium\n"), setup="node")
-    assert ci.aufrufe["install"] == [] and "PLAYWRIGHT_BROWSERS_PATH" not in env
+    _node(ci, monkeypatch)
+    root = _repo(tmp_path, "TEST_BROWSER=chromium-headless-shell\n")
+    env, _ = _vorbereiten(ci, tmp_path, root, setup="node")
+    cache = ci.CACHE / "ms-playwright"
+    # Aus dem Cache, nicht aus dem Arbeitsbereich: Verschwindet der, räumt Playwright sonst den Browser weg.
+    assert [a for a, _ in ci.aufrufe["install"]] == [
+        ["node", str(ci.CACHE / "node" / "abc123" / "node_modules" / "playwright" / "cli.js"), "install", "chromium-headless-shell"]]
+    assert env["PLAYWRIGHT_BROWSERS_PATH"] == str(cache) and Path(env["CHROME_BIN"]).is_file()
+    assert Path(env["CHROME_BIN"]).name == "chrome-headless-shell" and str(env["CHROME_BIN"]).startswith(str(cache))
+    assert env["PATH"].startswith(f"{root}/node_modules/.bin:") and env["HOME"] == str(tmp_path / "lauf" / "home")
+
+
+def test_node_ohne_schluessel_unveraendert(ci, tmp_path, monkeypatch):
+    _install(ci, monkeypatch)
+    _node(ci, monkeypatch)
+    env, _ = _vorbereiten(ci, tmp_path, _repo(tmp_path, ""), setup="node")
+    assert ci.aufrufe["install"] == [] and "CHROME_BIN" not in env and "PLAYWRIGHT_BROWSERS_PATH" not in env
+
+
+def test_node_ohne_playwright_rc_2(ci, tmp_path, monkeypatch):
+    _install(ci, monkeypatch)
+    _node(ci, monkeypatch, mit_playwright=False)
+    out = io.StringIO()
+    root = _repo(tmp_path, "TEST_BROWSER=chromium-headless-shell\n")
+    with pytest.raises(SystemExit) as e:
+        ci.vorbereiten(root, root, "node", tmp_path / "lauf", out)
+    assert e.value.code == 2 and "playwright steht nicht in package.json" in out.getvalue()
+
+
+def test_anderer_browser_setzt_chrome_bin_nicht(ci, tmp_path, monkeypatch):
+    _install(ci, monkeypatch)
+    env, _ = _vorbereiten(ci, tmp_path, _repo(tmp_path, "TEST_BROWSER=webkit\n"))
+    assert "CHROME_BIN" not in env and "trocken" not in ci.aufrufe
+
+
+def _ohne_recht(pfad):
+    _programm(pfad)
+    pfad.chmod(0o644)
+
+
+@pytest.mark.parametrize("fall", [
+    dict(programm=lambda p: None), dict(programm=lambda p: p.mkdir(parents=True)), dict(programm=_ohne_recht),
+    dict(trocken_rc=1), dict(trocken_rc="frist"),
+], ids=["fehlt", "ordner", "nicht ausfuehrbar", "fehler mit Teilausgabe", "frist"])
+def test_ohne_sicheres_programm_rc_1(ci, tmp_path, monkeypatch, fall):
+    """Cloud-worker2 zu PR #62: Nur eine ausführbare Datei aus einer erfolgreichen Auskunft wird CHROME_BIN."""
+    _install(ci, monkeypatch, **fall)
+    out = io.StringIO()
+    root = _repo(tmp_path, "TEST_BROWSER=chromium-headless-shell\n")
+    with pytest.raises(SystemExit) as e:
+        ci.vorbereiten(root, root, "python", tmp_path / "lauf", out)
+    assert e.value.code == 1 and "Programm von chromium-headless-shell nicht gefunden" in out.getvalue()

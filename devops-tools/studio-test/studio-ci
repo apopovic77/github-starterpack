@@ -610,9 +610,13 @@ def build_venv(py, venv: Path, workdir: Path, present, extra, cons, out, repo_co
 
 # #7423: Browser für Playwright, nur für Repos, die sie in .devops/studio-test.conf verlangen (TEST_BROWSER). Der Cache
 # liegt je Benutzer unter ~/ci/cache, denn HOME ist je Lauf leer. Ohne den Schlüssel ändert sich nichts, die Takt-Suite
-# der cloud-api braucht keinen Browser.
+# der cloud-api braucht keinen Browser. Seit #8440 auch für Node-Repos.
+# Für Chrome nur chromium-headless-shell nehmen: Auf studio stürzen das installierte Google Chrome und der volle Chromium
+# (--headless) bei jedem Schließen ab und lassen Absturzbericht und Programmkopie liegen (gemessen 24.12.2026, 48 von 48).
 BROWSER_NAMEN = frozenset({"chromium", "chromium-headless-shell", "firefox", "webkit"})
 BROWSER_CACHE = "ms-playwright"
+SHELL_NAME = "chromium-headless-shell"
+SHELL_PROGRAMME = ("chrome-headless-shell", "headless_shell")
 BROWSER_FRIST_S = 900
 
 
@@ -626,19 +630,52 @@ def browser_namen(conf: dict, out) -> list:
     return sorted(set(namen))
 
 
-def prepare_browser(venv_env: dict, namen, out) -> dict:
-    """`playwright install <namen>` mit dem Playwright der venv in den Cache des Benutzers; lädt nur, was fehlt.
-    Gibt PLAYWRIGHT_BROWSERS_PATH für den Lauf zurück. Scheitert die Installation, endet der Lauf mit rc 1."""
+def playwright_python(venv_env: dict) -> list:
+    return [str(Path(venv_env["VIRTUAL_ENV"]) / "bin" / "python"), "-m", "playwright"]
+
+
+def playwright_node(workdir: Path, out) -> list:
+    """Playwright aus dem Paket-Cache, nicht aus dem Arbeitsbereich: Playwright merkt sich je Fassung, woher es installiert
+    wurde, und räumt Browser weg, deren Herkunft fehlt. Arbeitsbereiche verschwinden nach drei Tagen, der Cache bleibt."""
+    key = (workdir / "node_modules" / ".studio-ci-key").read_text().strip()
+    cli = CACHE / "node" / key / "node_modules" / "playwright" / "cli.js"
+    if not cli.is_file():
+        log(out, "TEST_BROWSER: playwright steht nicht in package.json")
+        raise SystemExit(2)
+    return ["node", str(cli)]
+
+
+def shell_programm(playwright: list, env: dict, out) -> str:
+    """Pfad der headless-shell zur installierten Fassung. Den Ordner nennt Playwright selbst (`install --dry-run`)."""
+    try:
+        r = subprocess.run([*playwright, "install", "--dry-run", SHELL_NAME], env=env, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, timeout=60)
+        rc, aus = r.returncode, r.stdout
+    except subprocess.TimeoutExpired:
+        rc, aus = "frist", ""
+    # Eine Ausgabe trotz Fehler zählt nicht, sie kann unvollständig sein. Nur eine ausführbare Datei ist ein Programm.
+    orte = [z.split(":", 1)[1].strip() for z in aus.splitlines() if z.strip().startswith("Install location:")] if rc == 0 else []
+    for o in orte:
+        for name in SHELL_PROGRAMME:
+            for treffer in sorted(Path(o).glob(f"*/{name}")):
+                if treffer.is_file() and os.access(treffer, os.X_OK):
+                    return str(treffer)
+    log(out, f"Programm von {SHELL_NAME} nicht gefunden (rc={rc})")
+    raise SystemExit(1)
+
+
+def prepare_browser(playwright: list, pfade: str, namen, out) -> dict:
+    """`playwright install <namen>` mit dem Playwright des Repos in den Cache des Benutzers; lädt nur, was fehlt.
+    Gibt PLAYWRIGHT_BROWSERS_PATH für den Lauf zurück, mit der headless-shell auch CHROME_BIN. Scheitert die
+    Installation, endet der Lauf mit rc 1."""
     pfad = CACHE / BROWSER_CACHE
     pfad.mkdir(parents=True, exist_ok=True, mode=0o700)
-    py = Path(venv_env["VIRTUAL_ENV"]) / "bin" / "python"
-    env = {"HOME": str(HOME), "LANG": "en_US.UTF-8", "PATH": venv_env.get("PATH", BREW_PATH),
-           "PLAYWRIGHT_BROWSERS_PATH": str(pfad)}
+    env = {"HOME": str(HOME), "LANG": "en_US.UTF-8", "PATH": pfade, "PLAYWRIGHT_BROWSERS_PATH": str(pfad)}
     t0 = time.time()
     with Lock(CACHE / f"{BROWSER_CACHE}.lock"):
         # Eigene Prozessgruppe: Playwright startet einen Node-Treiber, der nach der Frist sonst verwaist weiterlädt
         # (Cloud-worker2 H1 zu PR #51). Nach der Frist geht die ganze Gruppe, erst TERM, dann KILL.
-        p = subprocess.Popen([str(py), "-m", "playwright", "install", *namen], env=env, stdout=subprocess.PIPE,
+        p = subprocess.Popen([*playwright, "install", *namen], env=env, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, start_new_session=True)
         try:
             aus, _ = p.communicate(timeout=BROWSER_FRIST_S)
@@ -660,7 +697,10 @@ def prepare_browser(venv_env: dict, namen, out) -> dict:
             log(out, f"  {zeile[:200]}")
         raise SystemExit(1)
     log(out, f"Browser für Playwright bereit ({' '.join(namen)}) in {time.time() - t0:.0f} s")
-    return {"PLAYWRIGHT_BROWSERS_PATH": str(pfad)}
+    lauf = {"PLAYWRIGHT_BROWSERS_PATH": str(pfad)}
+    if SHELL_NAME in namen:
+        lauf["CHROME_BIN"] = shell_programm(playwright, env, out)
+    return lauf
 
 
 def local_file_deps(workdir: Path, out) -> list:
@@ -1938,19 +1978,21 @@ def vorbereiten(root, workdir, setup, run_tmp, out):
     if _pg_aktiv():
         env["STUDIO_TEST_PG_DIR"] = str(CI / "pg" / run_tmp.name)
     run_tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
+    browser = browser_namen(repo_conf(root), out) if setup in ("python", "node") else []
     if setup == "python":
         extra = repo_conf(root).get("TEST_PIP", "").split()
         bad = [x for x in extra if not PIP_SPEC_RE.match(x)]
         if bad:
             log(out, f"TEST_PIP: ungültige Angabe {bad[0]!r} (nur Paket[extra]==Version)")
             raise SystemExit(2)
-        browser = browser_namen(repo_conf(root), out)
         env.update(prepare_python(workdir, ["requirements.lock", "requirements.txt", "requirements-dev.txt",
                                             "requirements-test.txt"], out, extra, root=root))
         if browser:
-            env.update(prepare_browser(env, browser, out))
+            env.update(prepare_browser(playwright_python(env), env.get("PATH", BREW_PATH), browser, out))
     elif setup == "node":
         env.update(prepare_node(workdir, out))
+        if browser:
+            env.update(prepare_browser(playwright_node(workdir, out), env.get("PATH", BREW_PATH), browser, out))
     build_git_index(root, out)
     raise_nofile(out)
     # Eigenes Home je Lauf: Das echte Home gehört root, und Tests sollen ohnehin kein fremdes
