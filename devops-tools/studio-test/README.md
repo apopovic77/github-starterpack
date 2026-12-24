@@ -554,7 +554,11 @@ Auslagern auf mac, wenn zwei Suiten gleichzeitig liefen.
   Der Arbeitsbereich bekommt einen APFS-Klon (`cp -c`), sofort und ohne Platzbedarf. Lokale
   `file:`-Abhängigkeiten (etwa `vendor/*.tgz`) kommen mit und zählen zum Cache-Schlüssel.
 - `studio-ci aufraeumen` löscht Läufe und Arbeitsbereiche nach 3 Tagen ohne Nutzung, Caches nach
-  7 Tagen. Die Nutzung eines Arbeitsbereichs (Sync oder Lauf) steht als Marke unter `~/ci/ws-genutzt/`,
+  7 Tagen ohne Nutzung. Er wartet zuerst bis zu 60 Minuten auf das Ende einer Takt-Suite; rechnet sie dann noch, räumt
+  erst der nächste Lauf auf. Jeder Lauf, der eine venv oder `node_modules` nimmt, setzt die Zeit an ihrem Ordner und
+  sperrt ihn geteilt bis zu seinem Ende; gelöscht wird nur unter der exklusiven Sperre und nach neuer Prüfung der Zeit.
+  Bis 24.12.2026 zählte nur die Bauzeit, und der Aufräumer nahm einer laufenden Takt-Suite die Umgebung weg (#8184).
+  Die Nutzung eines Arbeitsbereichs (Sync oder Lauf) steht als Marke unter `~/ci/ws-genutzt/`,
   außerhalb des Arbeitsbereichs, weil rsync `--delete` darin aufräumt. Liegen die übrigen Arbeitsbereiche
   zusammen über `STUDIO_CI_WS_GB` (Vorgabe 40), gehen die am längsten ungenutzten, bis die Grenze hält,
   nie einer aus den letzten 2 Stunden. Ein Fehler beim Löschen endet mit rc 1 und steht auf stderr.

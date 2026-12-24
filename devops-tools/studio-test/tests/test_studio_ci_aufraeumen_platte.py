@@ -35,6 +35,7 @@ def ci(tmp_path, monkeypatch):
     if hasattr(m, "GENUTZT"):                    # ältere Fassung (Gegenprobe) mit fester Konstante
         monkeypatch.setattr(m, "GENUTZT", home / "ci" / "ws-genutzt")
     monkeypatch.delenv("STUDIO_CI_WS_GB", raising=False)
+    monkeypatch.setattr(m, "VORRANG_DATEI", tmp_path / "takt" / "takt.lock")   # nie auf den echten Takt warten
 
     def verboten(*a, **k):                       # #8274: ein Aufräumtest schickt nie ein echtes Signal
         raise AssertionError("Aufräumtest wollte ein echtes Signal schicken")
@@ -164,6 +165,88 @@ def test_cache_bleibt_sieben_tage(ci):
         _alt(d, s)
     assert ci.cmd_aufraeumen([]) == 0
     assert jung.exists() and not alt.exists()
+
+
+# ---- #8184: Am 24.12.2026 löschte der Aufräumer die Umgebung einer laufenden Takt-Suite (Lauf 51524985158)
+
+
+def _fertige_venv(ci, tmp_path, monkeypatch, alter_s):
+    """Alte, fertig gebaute Umgebung, wie prepare_python sie für diesen Arbeitsbereich findet. Gebaut wird nichts."""
+    arbeit = tmp_path / "arbeit"
+    arbeit.mkdir()
+    (arbeit / "requirements.txt").write_text("fastapi\n")
+
+    def bauen(py, venv, *a, **k):
+        venv.mkdir(parents=True)
+        return True
+    monkeypatch.setattr(ci, "build_venv", bauen)
+    monkeypatch.setattr(ci, "pick_python", lambda *a: "/usr/bin/python3")
+
+    def nehmen():
+        with open(os.devnull, "w") as out:
+            return Path(ci.prepare_python(arbeit, ["requirements.txt"], out)["VIRTUAL_ENV"])
+    venv = nehmen()
+    for fd in ci.__dict__.get("_CACHES_IN_NUTZUNG", []):
+        os.close(fd)
+    ci.__dict__.get("_CACHES_IN_NUTZUNG", []).clear()
+    _alt(venv, alter_s)
+    return venv, nehmen
+
+
+def test_benutzte_aber_alte_umgebung_bleibt(ci, tmp_path, monkeypatch):
+    venv, nehmen = _fertige_venv(ci, tmp_path, monkeypatch, 10 * TAG)
+    assert nehmen() == venv                              # ein Lauf nimmt sie, gebaut am 14.12.
+    assert ci.cmd_aufraeumen([]) == 0
+    assert (venv / ".fertig").exists()
+
+
+def test_umgebung_eines_laufenden_laufs_bleibt_auch_mit_alter_zeit(ci, tmp_path, monkeypatch):
+    """Die Zeit allein genügt nicht: Stellt etwas sie zurück, schützt die Sperre bis zum Ende des Laufs."""
+    venv, nehmen = _fertige_venv(ci, tmp_path, monkeypatch, 10 * TAG)
+    nehmen()
+    _alt(venv, 10 * TAG)
+    assert ci.cmd_aufraeumen([]) == 0 and venv.exists()
+    os.close(ci._CACHES_IN_NUTZUNG.pop())                # Lauf zu Ende
+    assert ci.cmd_aufraeumen([]) == 0 and not venv.exists()
+
+
+def test_umgebung_im_bau_bleibt(ci):
+    d = ci.CACHE / "venv" / "py3.11-abc"
+    d.mkdir(parents=True)
+    _alt(d, 10 * TAG)
+    with ci.Lock(ci.CACHE / "venv" / "py3.11-abc.lock"):
+        assert ci.cmd_aufraeumen([]) == 0 and d.exists()
+    assert ci.cmd_aufraeumen([]) == 0 and not d.exists()
+
+
+def test_node_modules_nutzung_setzt_zeit_und_sperre(ci, tmp_path, monkeypatch):
+    arbeit = tmp_path / "arbeit"
+    arbeit.mkdir()
+    for f in ("package.json", "package-lock.json"):
+        (arbeit / f).write_text("{}")
+    monkeypatch.setattr(ci.subprocess, "run", lambda *a, **k: ci.subprocess.CompletedProcess(a, 0))
+    with open(os.devnull, "w") as out:
+        ci.prepare_node(arbeit, out)
+        cached = next(p for p in (ci.CACHE / "node").iterdir() if p.is_dir())
+        _alt(cached, 10 * TAG)
+        ci.prepare_node(arbeit, out)
+    assert time.time() - cached.stat().st_mtime < 60
+    _alt(cached, 10 * TAG)
+    assert ci.cmd_aufraeumen([]) == 0 and cached.exists()
+
+
+def test_aufraeumen_wartet_auf_den_takt(ci, monkeypatch, capsys):
+    alt = ci.CACHE / "venv" / "h2"
+    alt.mkdir(parents=True)
+    _alt(alt, 8 * TAG)
+    uhr = {"t": 0.0}
+    monkeypatch.setattr(ci.time, "monotonic", lambda: uhr["t"])
+    monkeypatch.setattr(ci.time, "sleep", lambda s: uhr.__setitem__("t", uhr["t"] + s))
+    monkeypatch.setattr(ci, "takt_laeuft", lambda: True)
+    assert ci.cmd_aufraeumen([]) == 0                    # rechnet nach einer Stunde noch: nichts angefasst
+    assert alt.exists() and uhr["t"] >= 3600 and "Takt-Suite rechnet noch" in capsys.readouterr().out
+    monkeypatch.setattr(ci, "takt_laeuft", lambda: uhr["t"] < 3700)
+    assert ci.cmd_aufraeumen([]) == 0 and not alt.exists()
 
 
 # ---- ReviewCodex zu #37 @ 28384d34: M1 Sperre, M2 keine Linkfolge, M3 continue

@@ -54,7 +54,8 @@ SLOTS = CI / "slots"
 # gemeinsamen Arbeitsbereich je Agent und Repo gibt es bewusst nicht: Gegenproben laufen aus zwei Worktrees
 # gleichzeitig (alt gegen neu) und würden sich überschreiben.
 AUFRAEUMEN_TAGE = 3              # Läufe und Arbeitsbereiche ohne Nutzung
-CACHE_TAGE = 7                   # venv- und node-Caches ohne Nutzung (bis 24.12.2026: 14, #8184)
+CACHE_TAGE = 7                   # venv- und node-Caches ohne Nutzung; jede Nutzung setzt die Zeit (_cache_nehmen)
+AUFRAEUMEN_WARTEN_S = 60 * 60    # so lange wartet das Aufräumen auf eine rechnende Takt-Suite, danach der nächste Lauf
 WS_GRENZE_GB_VORGABE = 40.0      # alle Arbeitsbereiche zusammen, darüber gehen die am längsten ungenutzten
 WS_SCHONFRIST_S = 2 * 3600       # ein eben genutzter Arbeitsbereich bleibt auch über der Grenze
 MAX_SLOTS = int(os.environ.get("STUDIO_CI_SLOTS", "3"))
@@ -502,6 +503,20 @@ def test_pins(workdir: Path, extra) -> set:
     return names
 
 
+_CACHES_IN_NUTZUNG: list = []     # Deskriptoren, offen bis zum Ende des Prozesses
+
+
+def _cache_nehmen(d: Path) -> None:
+    """Eine venv oder node_modules für diesen Lauf nehmen: Zeit am Ordner setzen und ihn bis zum Ende des Prozesses
+    geteilt sperren. Der Aufrufer hält die Sperre des Schlüssels (`<schlüssel>.lock`), der Aufräumer nimmt beide exklusiv.
+    Bis 24.12.2026 fehlte beides: Der Aufräumer sah nur die Bauzeit und löschte die Umgebung einer laufenden Takt-Suite
+    (Lauf 51524985158, #8184)."""
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fcntl.flock(fd, fcntl.LOCK_SH)
+    os.utime(fd)
+    _CACHES_IN_NUTZUNG.append(fd)
+
+
 def prepare_python(workdir: Path, req_files, out, extra_pip=(), root: Path = None):
     want, cons = read_abgleich(root or workdir)
     streng = ((root or workdir) / ".studio-test" / "streng").is_file()
@@ -559,6 +574,7 @@ def prepare_python(workdir: Path, req_files, out, extra_pip=(), root: Path = Non
                 log(out, "streng: Die Umgebung im Cache ist ohne Versionen aus Produktion gebaut, Abbruch")
                 raise SystemExit(3)
             log(out, "Hinweis: Umgebung ohne Versionen aus Produktion (sie passten nicht zu diesem Stand)")
+        _cache_nehmen(venv)
     if cons:
         log(out, f"Python {ver}, {len(cons)} Pakete in der Version der Produktion")
     return {"VIRTUAL_ENV": str(venv), "PATH": f"{venv}/bin:" + BREW_PATH}
@@ -725,6 +741,7 @@ def prepare_node(workdir: Path, out):
                 raise SystemExit(rc)
             (cached / ".fertig").write_text(str(int(time.time())))
             log(out, f"node_modules fertig in {time.time() - t0:.0f} s")
+        _cache_nehmen(cached)
     marker = workdir / "node_modules" / ".studio-ci-key"
     if not (marker.is_file() and marker.read_text() == key):
         remove_path(workdir / "node_modules")
@@ -2200,8 +2217,23 @@ def _ws_grenze() -> float:
 
 
 def _cache_weg(d: Path, fehler: list) -> int:
+    """Eine venv oder node_modules löschen, wenn sie seit CACHE_TAGE niemand genommen hat. Geprüft und gelöscht wird unter
+    der Sperre des Schlüssels (kein Lauf nimmt oder baut sie gerade) und der exklusiven Sperre des Ordners (kein laufender
+    Lauf benutzt sie, `_cache_nehmen`). Ist eine davon belegt, bleibt sie. 1, wenn gelöscht."""
+    def belegt(_halter):
+        raise BlockingIOError
     try:
-        shutil.rmtree(d)
+        with Lock(d.parent / f"{d.name}.lock", beim_warten=belegt):
+            fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if time.time() - os.fstat(fd).st_mtime <= CACHE_TAGE * 86400:
+                    return 0
+                shutil.rmtree(d)
+            finally:
+                os.close(fd)
+    except (BlockingIOError, FileNotFoundError):
+        return 0
     except OSError as e:
         fehler.append(f"{d.parent.name}/{d.name}: {type(e).__name__}")
         return 0
@@ -2516,12 +2548,26 @@ def _klone_putzen(fehler: list) -> int:
     return n
 
 
+def _takt_abwarten() -> bool:
+    """Auf das Ende einer Takt-Suite warten, höchstens AUFRAEUMEN_WARTEN_S. False, wenn sie dann noch rechnet. Beginnt eine
+    während des Aufräumens, läuft es weiter; was sie benutzt, schützen die Sperren."""
+    ende = time.monotonic() + AUFRAEUMEN_WARTEN_S
+    while takt_laeuft():
+        if time.monotonic() >= ende:
+            return False
+        time.sleep(20)
+    return True
+
+
 def cmd_aufraeumen(_args):
-    """Läufe und Arbeitsbereiche nach AUFRAEUMEN_TAGE ohne Nutzung, Caches nach CACHE_TAGE. Liegen die übrigen
+    """Wartet zuerst auf das Ende einer rechnenden Takt-Suite (#8184). Danach: Läufe und Arbeitsbereiche nach AUFRAEUMEN_TAGE ohne Nutzung, Caches nach CACHE_TAGE. Liegen die übrigen
     Arbeitsbereiche zusammen über STUDIO_CI_WS_GB (Vorgabe WS_GRENZE_GB_VORGABE), gehen die am längsten ungenutzten,
     bis die Grenze hält, nie einer aus den letzten WS_SCHONFRIST_S. Danach verwaiste Sperrdateien der Arbeitsbereiche
     und alte Reste in CI/tmp (#6698), zuletzt alte Chrome-Kopien (#8184). Ein Fehler beim Löschen endet mit rc 1."""
     ensure_dirs()                                   # bricht ab, wenn ci, ws oder ws-genutzt ein Link ist (#37 M2)
+    if not _takt_abwarten():
+        print("aufräumen: Die Takt-Suite rechnet noch, weiter im nächsten Lauf")
+        return 0
     now = time.time()
     n = 0
     fehler: list = []
@@ -2531,8 +2577,7 @@ def cmd_aufraeumen(_args):
             n += 1
     for base in (CACHE / "venv", CACHE / "node"):
         for d in base.iterdir() if base.exists() else []:
-            if (d.is_dir() and now - d.stat().st_atime > CACHE_TAGE * 86400
-                    and now - d.stat().st_mtime > CACHE_TAGE * 86400):
+            if not d.is_symlink() and d.is_dir() and now - d.stat().st_mtime > CACHE_TAGE * 86400:
                 n += _cache_weg(d, fehler)
 
     def alt(t):

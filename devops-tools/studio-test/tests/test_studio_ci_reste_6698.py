@@ -36,6 +36,7 @@ def ci(tmp_path, monkeypatch):
     if hasattr(m, "GENUTZT"):
         monkeypatch.setattr(m, "GENUTZT", home / "ci" / "ws-genutzt")
     monkeypatch.delenv("STUDIO_CI_WS_GB", raising=False)
+    monkeypatch.setattr(m, "VORRANG_DATEI", tmp_path / "takt" / "takt.lock")   # nie auf den echten Takt warten
     m.ensure_dirs()
     (m.CI / "tmp").mkdir()
 
