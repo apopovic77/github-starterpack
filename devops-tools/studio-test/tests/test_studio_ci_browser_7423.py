@@ -76,7 +76,13 @@ class _Installation:
         return self.returncode
 
 
-def _install(ci, monkeypatch, rc=0, frist=False, programm=True):
+def _programm(pfad):
+    pfad.parent.mkdir(parents=True, exist_ok=True)
+    pfad.write_text("")
+    pfad.chmod(0o755)
+
+
+def _install(ci, monkeypatch, rc=0, frist=False, programm=_programm, trocken_rc=0):
     echt = subprocess.Popen
     ci.aufrufe.setdefault("gruppe", [])
     ci.aufrufe.setdefault("killpg", [])
@@ -91,11 +97,11 @@ def _install(ci, monkeypatch, rc=0, frist=False, programm=True):
         assert list(argv[-3:]) == ["install", "--dry-run", "chromium-headless-shell"], argv
         ci.aufrufe.setdefault("trocken", []).append(list(argv))
         ordner = Path(k["env"]["PLAYWRIGHT_BROWSERS_PATH"]) / "chromium_headless_shell-1223"
-        if programm:
-            (ordner / "chrome-headless-shell-mac-arm64").mkdir(parents=True, exist_ok=True)
-            (ordner / "chrome-headless-shell-mac-arm64" / "chrome-headless-shell").write_text("")
+        programm(ordner / "chrome-headless-shell-mac-arm64" / "chrome-headless-shell")
         aus = f"Chrome Headless Shell 148.0 (playwright chromium-headless-shell v1223)\n  Install location:    {ordner}\n"
-        return subprocess.CompletedProcess(argv, 0, stdout=aus)
+        if trocken_rc == "frist":
+            raise subprocess.TimeoutExpired(argv, k["timeout"])
+        return subprocess.CompletedProcess(argv, trocken_rc, stdout=aus)
 
     monkeypatch.setattr(ci.subprocess, "run", run)
     monkeypatch.setattr(ci.subprocess, "Popen", popen)
@@ -207,8 +213,18 @@ def test_anderer_browser_setzt_chrome_bin_nicht(ci, tmp_path, monkeypatch):
     assert "CHROME_BIN" not in env and "trocken" not in ci.aufrufe
 
 
-def test_programm_fehlt_nach_der_installation_rc_1(ci, tmp_path, monkeypatch):
-    _install(ci, monkeypatch, programm=False)
+def _ohne_recht(pfad):
+    _programm(pfad)
+    pfad.chmod(0o644)
+
+
+@pytest.mark.parametrize("fall", [
+    dict(programm=lambda p: None), dict(programm=lambda p: p.mkdir(parents=True)), dict(programm=_ohne_recht),
+    dict(trocken_rc=1), dict(trocken_rc="frist"),
+], ids=["fehlt", "ordner", "nicht ausfuehrbar", "fehler mit Teilausgabe", "frist"])
+def test_ohne_sicheres_programm_rc_1(ci, tmp_path, monkeypatch, fall):
+    """Cloud-worker2 zu PR #62: Nur eine ausführbare Datei aus einer erfolgreichen Auskunft wird CHROME_BIN."""
+    _install(ci, monkeypatch, **fall)
     out = io.StringIO()
     root = _repo(tmp_path, "TEST_BROWSER=chromium-headless-shell\n")
     with pytest.raises(SystemExit) as e:

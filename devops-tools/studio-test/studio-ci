@@ -637,11 +637,13 @@ def shell_programm(playwright: list, env: dict, out) -> str:
         rc, aus = r.returncode, r.stdout
     except subprocess.TimeoutExpired:
         rc, aus = "frist", ""
-    for o in (z.split(":", 1)[1].strip() for z in aus.splitlines() if z.strip().startswith("Install location:")):
+    # Eine Ausgabe trotz Fehler zählt nicht, sie kann unvollständig sein. Nur eine ausführbare Datei ist ein Programm.
+    orte = [z.split(":", 1)[1].strip() for z in aus.splitlines() if z.strip().startswith("Install location:")] if rc == 0 else []
+    for o in orte:
         for name in SHELL_PROGRAMME:
-            treffer = sorted(Path(o).glob(f"*/{name}"))
-            if treffer:
-                return str(treffer[0])
+            for treffer in sorted(Path(o).glob(f"*/{name}")):
+                if treffer.is_file() and os.access(treffer, os.X_OK):
+                    return str(treffer)
     log(out, f"Programm von {SHELL_NAME} nicht gefunden (rc={rc})")
     raise SystemExit(1)
 
