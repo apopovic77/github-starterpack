@@ -55,13 +55,22 @@ TEST_PIP=pytest-asyncio==1.3.0 greenlet
 TEST_WAIT=600
 ```
 
-### Browser für Playwright (`TEST_BROWSER`, #7423)
+### Browser für Playwright (`TEST_BROWSER`, #7423, #8440)
 
 Ein Repo, dessen Tests einen echten Browser starten, nennt ihn in `.devops/studio-test.conf`, etwa
 `TEST_BROWSER=chromium-headless-shell`. Erlaubt sind `chromium`, `chromium-headless-shell`, `firefox` und `webkit`,
-mehrere mit Leerzeichen. Ein anderer Wert beendet den Lauf mit rc 2. Nur bei `TEST_SETUP=python`.
+mehrere mit Leerzeichen. Ein anderer Wert beendet den Lauf mit rc 2. Gilt bei `TEST_SETUP=python` und, seit #8440, bei
+`node`.
 
-- Nach der venv ruft studio-ci `<venv>/bin/python -m playwright install <namen>` auf. Die Browser liegen je Benutzer
+- **Für Chrome immer `chromium-headless-shell`, nie das installierte Google Chrome.** Auf studio stürzen Google Chrome und
+  der volle `chromium` mit `--headless` bei jedem Schließen eines Kontexts oder Browsers ab (Signal 11 oder 10, gemessen
+  am 24.12.2026: 48 von 48, die headless-shell 0 von 16). Google Chrome lässt dabei je Start einen Absturzbericht und
+  eine Programmkopie liegen, und ein Test, der danach denselben Browser weiterbenutzt, wird zu Unrecht rot.
+- **`CHROME_BIN`:** Mit `chromium-headless-shell` bekommt der Lauf den Pfad des Programms in `CHROME_BIN`. Ein Test startet
+  ihn mit `launch({ executablePath: process.env.CHROME_BIN || … })`, ohne `channel: 'chrome'`. Wer `CHROME_BIN` im eigenen
+  Befehl selbst auf Google Chrome setzt, hebt das wieder auf. Bei einem Lauf am Kern (`--local`) ist die Variable nicht gesetzt.
+- Nach der venv ruft studio-ci `<venv>/bin/python -m playwright install <namen>` auf, bei Node `playwright/cli.js` aus dem
+  Paket-Cache. Dafür muss `playwright` in `package.json` stehen, sonst rc 2. Die Browser liegen je Benutzer
   unter `~/ci/cache/ms-playwright`, unter einer Sperre. Playwright lädt nur, was der Version fehlt, sonst kehrt der
   Aufruf sofort zurück. Der Lauf bekommt `PLAYWRIGHT_BROWSERS_PATH` auf diesen Ordner, sein HOME bleibt das leere je Lauf.
 - Scheitert die Installation (oder dauert sie über 900 s), endet der Lauf mit „Browser für Playwright nicht installiert“
