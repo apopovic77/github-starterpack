@@ -554,7 +554,11 @@ Auslagern auf mac, wenn zwei Suiten gleichzeitig liefen.
   Der Arbeitsbereich bekommt einen APFS-Klon (`cp -c`), sofort und ohne Platzbedarf. Lokale
   `file:`-Abhängigkeiten (etwa `vendor/*.tgz`) kommen mit und zählen zum Cache-Schlüssel.
 - `studio-ci aufraeumen` löscht Läufe und Arbeitsbereiche nach 3 Tagen ohne Nutzung, Caches nach
-  7 Tagen. Die Nutzung eines Arbeitsbereichs (Sync oder Lauf) steht als Marke unter `~/ci/ws-genutzt/`,
+  7 Tagen ohne Nutzung. Er wartet zuerst bis zu 60 Minuten auf das Ende einer Takt-Suite; rechnet sie dann noch, räumt
+  erst der nächste Lauf auf. Jeder Lauf, der eine venv oder `node_modules` nimmt, setzt die Zeit an ihrem Ordner und
+  sperrt ihn geteilt bis zu seinem Ende; gelöscht wird nur unter der exklusiven Sperre und nach neuer Prüfung der Zeit.
+  Bis 24.12.2026 zählte nur die Bauzeit, und der Aufräumer nahm einer laufenden Takt-Suite die Umgebung weg (#8184).
+  Die Nutzung eines Arbeitsbereichs (Sync oder Lauf) steht als Marke unter `~/ci/ws-genutzt/`,
   außerhalb des Arbeitsbereichs, weil rsync `--delete` darin aufräumt. Liegen die übrigen Arbeitsbereiche
   zusammen über `STUDIO_CI_WS_GB` (Vorgabe 40), gehen die am längsten ungenutzten, bis die Grenze hält,
   nie einer aus den letzten 2 Stunden. Ein Fehler beim Löschen endet mit rc 1 und steht auf stderr.
@@ -575,12 +579,12 @@ Auslagern auf mac, wenn zwei Suiten gleichzeitig liefen.
   älter als 24 Stunden gehen, höchstens 400 je Lauf und höchstens 10 Minuten, damit `fseventsd` nicht anwächst. Gezählt
   werden Versuche, die Frist gilt vor jedem einzelnen Löschen. Eine angefangene Kopie geht im nächsten Lauf weiter; war
   ihre oberste Ebene schon berührt, ist ihre mtime neu, und sie geht erst nach 24 Stunden.
-- **Absturzberichte von Chrome (#8184, nur macOS):** Stürzt der Test-Browser ab, schreibt Chrome einen Bericht von rund
-  1,6 MB nach `~/Library/Application Support/Google/Chrome/Crashpad`, auch bei umgesetztem HOME. Bis 24.12.2026 waren es
-  7.286 mit 11,4 GB. Berichte älter als 24 Stunden gehen (`.dmp`, `.meta` in `completed`, `new`, `pending`), höchstens
-  60 Sekunden je Lauf. Die Einstellungen daneben und alles andere bleiben. Der Aufräumer öffnet den Pfad ab dem Heim
-  Ordner für Ordner ohne Linkfolge; ein Link darin wird gemeldet (rc 1). Bei umgesetztem HOME, auch über einen Link auf
-  das echte Heim, läuft weder diese Regel noch die für die Chrome-Kopien.
+- **Absturzberichte von Chrome (#8184):** Jeder Lauf setzt `BREAKPAD_DUMP_LOCATION` auf seinen Ordner
+  `~/ci/tmp/<lauf>/absturz`. Stürzt der Test-Browser ab, liegt der Bericht dort und geht am Ende mit dem Lauf. Ohne die
+  Variable schreibt Chrome nach `~/Library/Application Support/Google/Chrome/Crashpad` (bis 24.12.2026 rund 7.300 mit
+  11,4 GB). Der Aufräumer kann dort nichts löschen: Als LaunchDaemon bekommt er dort `PermissionError`, über SSH
+  nicht (geprobt 24.12.2026, vermutlich der Datenschutz von macOS). Startet ein
+  Test Chrome mit einer eigenen Umgebung ohne diese Variable, landen die Berichte wieder dort.
 - **Sperrdatei je Lauf:** `Lock` öffnet ohne Linkfolge, ohne Kürzen und ohne Warten an einer FIFO. Es nimmt
   nur eine eigene reguläre Datei an. Ein Link, eine FIFO oder ein Hardlink bricht ab. Hat der Aufräumer die
   Datei entfernt, während ein Lauf wartet, sperrt der Lauf nach dem `flock` die neue Datei.
