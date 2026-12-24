@@ -2450,8 +2450,9 @@ KLON_ZEIT_S = 10 * 60           # beides schont fseventsd: Bei Millionen Dateiä
 
 def _echtes_heim_am_mac() -> bool:
     """Chrome legt Kopien und Absturzberichte beim Benutzer ab, auch wenn ein Lauf HOME umsetzt. Nur mit dem echten Heim
-    darf der Aufräumer dorthin, sonst löschte ein Test die echten Dateien."""
-    return sys.platform == "darwin" and HOME.resolve() == Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve()
+    darf der Aufräumer dorthin, sonst löschte ein Test die echten Dateien. Verglichen wird der Pfad, wie er dasteht: Ein
+    umgesetztes HOME, das über einen Link auf das echte Heim zeigt, zählt als umgesetzt (45147)."""
+    return sys.platform == "darwin" and str(HOME) == str(Path(pwd.getpwuid(os.geteuid()).pw_dir))
 
 
 def _klon_ordner():
@@ -2515,58 +2516,78 @@ def _klone_putzen(fehler: list) -> int:
 
 ABSTURZ_ALTER_S = 86400         # ein Tag reicht, um einen Absturz nachzusehen
 ABSTURZ_ZEIT_S = 60
+ABSTURZ_PFAD = ("Library", "Application Support", "Google", "Chrome", "Crashpad")
 ABSTURZ_ORDNER = ("completed", "new", "pending")
 ABSTURZ_ENDUNGEN = (".dmp", ".meta")
 
 
-def _absturz_ordner():
-    """Berichte, die Chrome bei jedem Absturz schreibt, auch mit `--disable-breakpad` und umgesetztem HOME. Niemand räumt
-    sie weg: Vom 8. bis 24.12.2026 sammelten sich 7.286 mit 11,4 GB, bis zu 1.800 am Tag."""
-    if not _echtes_heim_am_mac():
-        return None
-    return HOME / "Library" / "Application Support" / "Google" / "Chrome" / "Crashpad"
+def _absturz_heim():
+    """Heim, unter dem Chrome bei jedem Absturz einen Bericht ablegt (ABSTURZ_PFAD), auch mit `--disable-breakpad` und
+    umgesetztem HOME. Niemand räumt sie weg: Vom 8. bis 24.12.2026 sammelten sich 7.286 mit 11,4 GB, bis zu 1.800 am
+    Tag."""
+    return HOME if _echtes_heim_am_mac() else None
+
+
+def _kette_oeffnen(basis: Path, teile) -> int:
+    """`basis/teile…` Ordner für Ordner öffnen, jeden relativ zum vorigen und ohne Linkfolge. Ein Link an irgendeiner
+    Stelle wirft; mit dem ganzen Pfad auf einmal schützte O_NOFOLLOW nur den letzten Teil (45147)."""
+    fd = os.open(str(basis), _ORDNER_OEFFNEN)
+    for teil in teile:
+        try:
+            weiter = os.open(teil, _ORDNER_OEFFNEN, dir_fd=fd)
+        finally:
+            os.close(fd)
+        fd = weiter
+    return fd
 
 
 def _abstuerze_putzen(fehler: list) -> int:
     """Eigene Berichte älter als ABSTURZ_ALTER_S. Nur gewöhnliche Dateien mit bekannter Endung in den drei Ordnern der
-    Ablage, über Deskriptoren und nie über einen Link; Einstellungen und alles andere bleiben."""
-    wurzel = _absturz_ordner()
-    if wurzel is None:
+    Ablage, über Deskriptoren und nie über einen Link; Einstellungen und alles andere bleiben. Die Frist gilt vor jedem
+    Ordner, beim Einlesen und vor jedem Löschen."""
+    heim = _absturz_heim()
+    if heim is None:
         return 0
     n = 0
     ende = time.monotonic() + ABSTURZ_ZEIT_S
-    for unter in ABSTURZ_ORDNER:
-        try:
-            wfd = os.open(str(wurzel), _ORDNER_OEFFNEN)
+
+    def zeit_pruefen():
+        if time.monotonic() >= ende:
+            raise _Zeitgrenze
+    try:
+        for unter in ABSTURZ_ORDNER:
+            zeit_pruefen()
             try:
-                dfd = os.open(unter, _ORDNER_OEFFNEN, dir_fd=wfd)
-            finally:
-                os.close(wfd)
-        except FileNotFoundError:
-            continue
-        except OSError as e:
-            fehler.append(f"absturzberichte/{unter}: {type(e).__name__}")
-            continue
-        try:
-            with os.scandir(dfd) as it:
-                namen = [e.name for e in it if e.name.endswith(ABSTURZ_ENDUNGEN)]
-            for name in namen:
-                if time.monotonic() >= ende:
-                    print("absturzberichte: Grenze des Laufs erreicht, Rest beim nächsten")
-                    return n
-                try:
-                    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
-                    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
-                            or time.time() - st.st_mtime <= ABSTURZ_ALTER_S):
+                dfd = _kette_oeffnen(heim, (*ABSTURZ_PFAD, unter))
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                fehler.append(f"absturzberichte/{unter}: {type(e).__name__}")
+                continue
+            try:
+                namen = []
+                with os.scandir(dfd) as it:
+                    for e in it:
+                        zeit_pruefen()
+                        if e.name.endswith(ABSTURZ_ENDUNGEN):
+                            namen.append(e.name)
+                for name in namen:
+                    zeit_pruefen()
+                    try:
+                        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
+                                or time.time() - st.st_mtime <= ABSTURZ_ALTER_S):
+                            continue
+                        os.unlink(name, dir_fd=dfd)
+                        n += 1
+                    except FileNotFoundError:
                         continue
-                    os.unlink(name, dir_fd=dfd)
-                    n += 1
-                except FileNotFoundError:
-                    continue
-                except OSError as e:
-                    fehler.append(f"absturzberichte/{unter}/{name}: {type(e).__name__}")
-        finally:
-            os.close(dfd)
+                    except OSError as e:
+                        fehler.append(f"absturzberichte/{unter}/{name}: {type(e).__name__}")
+            finally:
+                os.close(dfd)
+    except _Zeitgrenze:
+        print("absturzberichte: Grenze des Laufs erreicht, Rest beim nächsten")
     return n
 
 

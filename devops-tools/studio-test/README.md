@@ -578,7 +578,9 @@ Auslagern auf mac, wenn zwei Suiten gleichzeitig liefen.
 - **Absturzberichte von Chrome (#8184, nur macOS):** Stürzt der Test-Browser ab, schreibt Chrome einen Bericht von rund
   1,6 MB nach `~/Library/Application Support/Google/Chrome/Crashpad`, auch bei umgesetztem HOME. Bis 24.12.2026 waren es
   7.286 mit 11,4 GB. Berichte älter als 24 Stunden gehen (`.dmp`, `.meta` in `completed`, `new`, `pending`), höchstens
-  60 Sekunden je Lauf. Die Einstellungen daneben und alles andere bleiben.
+  60 Sekunden je Lauf. Die Einstellungen daneben und alles andere bleiben. Der Aufräumer öffnet den Pfad ab dem Heim
+  Ordner für Ordner ohne Linkfolge; ein Link darin wird gemeldet (rc 1). Bei umgesetztem HOME, auch über einen Link auf
+  das echte Heim, läuft weder diese Regel noch die für die Chrome-Kopien.
 - **Sperrdatei je Lauf:** `Lock` öffnet ohne Linkfolge, ohne Kürzen und ohne Warten an einer FIFO. Es nimmt
   nur eine eigene reguläre Datei an. Ein Link, eine FIFO oder ein Hardlink bricht ab. Hat der Aufräumer die
   Datei entfernt, während ein Lauf wartet, sperrt der Lauf nach dem `flock` die neue Datei.

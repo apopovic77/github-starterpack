@@ -660,12 +660,18 @@ def test_tmp_getauscht_nach_dem_oeffnen(ci, monkeypatch, tmp_path):
 # ── Absturzberichte von Chrome (#8184) ────────────────────────────────────────────
 
 @pytest.fixture
-def berichte(ci, tmp_path, monkeypatch):
-    ordner = tmp_path / "Crashpad"
-    monkeypatch.setattr(ci, "_absturz_ordner", lambda: ordner)
+def ablage(ci, tmp_path, monkeypatch):
+    heim = tmp_path / "chrome-heim"
+    heim.mkdir()
+    monkeypatch.setattr(ci, "_absturz_heim", lambda: heim)
+    return heim / "Library" / "Application Support" / "Google" / "Chrome" / "Crashpad"
+
+
+@pytest.fixture
+def berichte(ablage):
 
     def neu(name, alter):
-        d = ordner / name
+        d = ablage / name
         d.parent.mkdir(parents=True, exist_ok=True)
         d.write_text("bericht")
         _alt(d, alter)
@@ -673,16 +679,16 @@ def berichte(ci, tmp_path, monkeypatch):
     return neu
 
 
-def test_alte_absturzberichte_gehen_frische_und_anderes_bleiben(ci, berichte, tmp_path, capsys):
+def test_alte_absturzberichte_gehen_frische_und_anderes_bleiben(ci, ablage, berichte, tmp_path, capsys):
     weg = [berichte(f"{o}/a{e}", 2 * TAG) for o in ("completed", "new", "pending") for e in (".dmp", ".meta")]
     bleibt = [berichte("completed/frisch.dmp", TAG / 2), berichte("settings.dat", 90 * TAG),
               berichte("completed/notiz.txt", 90 * TAG), berichte("attachments/x.dmp", 90 * TAG)]
     ziel = tmp_path / "ziel.dmp"
     ziel.write_text("fremd")
-    verweis = tmp_path / "Crashpad" / "completed" / "verweis.dmp"
+    verweis = ablage / "completed" / "verweis.dmp"
     verweis.symlink_to(ziel)
     os.utime(verweis, (time.time() - 9 * TAG,) * 2, follow_symlinks=False)
-    ordner = tmp_path / "Crashpad" / "completed" / "ordner.dmp"
+    ordner = ablage / "completed" / "ordner.dmp"
     ordner.mkdir()
     _alt(ordner, 9 * TAG)
     assert ci.cmd_aufraeumen([]) == 0
@@ -691,15 +697,24 @@ def test_alte_absturzberichte_gehen_frische_und_anderes_bleiben(ci, berichte, tm
     assert "aufgeräumt: 6" in capsys.readouterr().out
 
 
-def test_absturzberichte_nie_ueber_einen_link(ci, berichte, tmp_path):
-    berichte("new/a.dmp", 2 * TAG)
-    fremd = tmp_path / "fremd"
-    fremd.mkdir()
-    (fremd / "x.dmp").write_text("x")
-    _alt(fremd / "x.dmp", 9 * TAG)
-    (tmp_path / "Crashpad" / "completed").symlink_to(fremd)
-    assert ci.cmd_aufraeumen([]) == 1                    # gemeldet, die übrigen Ordner gehen trotzdem
-    assert (fremd / "x.dmp").exists() and not (tmp_path / "Crashpad" / "new" / "a.dmp").exists()
+@pytest.mark.parametrize("teil", ["Library", "Application Support", "Google", "Chrome", "Crashpad", "completed"])
+def test_absturzberichte_nie_ueber_einen_link(ci, ablage, berichte, tmp_path, teil):
+    """45147 M1: Ein Link irgendwo im Pfad, nicht nur am Ende, führte den Aufräumer in einen fremden Ordner."""
+    bericht = berichte("completed/x.dmp", 9 * TAG)
+    ort = next(p for p in bericht.parents if p.name == teil)
+    draussen = tmp_path / "draussen"
+    ort.rename(draussen)
+    ort.symlink_to(draussen)
+    assert bericht.exists()                              # über den Link erreichbar
+    assert ci.cmd_aufraeumen([]) == 1                    # gemeldet, nicht verfolgt
+    assert bericht.exists()
+
+
+def test_absturzberichte_andere_ordner_gehen_trotz_link(ci, ablage, berichte, tmp_path):
+    neu = berichte("new/a.dmp", 2 * TAG)
+    (tmp_path / "fremd").mkdir()
+    (ablage / "completed").symlink_to(tmp_path / "fremd")
+    assert ci.cmd_aufraeumen([]) == 1 and not neu.exists()
 
 
 def test_absturzberichte_ohne_ablage_und_mit_zeitgrenze(ci, berichte, monkeypatch, capsys):
@@ -710,11 +725,35 @@ def test_absturzberichte_ohne_ablage_und_mit_zeitgrenze(ci, berichte, monkeypatc
     assert alt.exists() and "absturzberichte: Grenze" in capsys.readouterr().out
 
 
+def test_absturzberichte_frist_gilt_schon_beim_einlesen(ci, ablage, berichte, monkeypatch, capsys):
+    """45147 M3: Ohne passende Endung prüfte der Aufräumer die Frist nie und las alle Ordner."""
+    for unter in ("completed", "new", "pending"):
+        berichte(f"{unter}/settings.dat", 9 * TAG)
+    uhr, gelesen, echt = {"t": 0.0}, [], os.scandir
+    monkeypatch.setattr(ci.time, "monotonic", lambda: uhr["t"])
+
+    def scandir(ziel):
+        if isinstance(ziel, int) and os.path.samestat(os.fstat(ziel), os.stat(ablage / "completed")):
+            uhr["t"] = 61.0
+        if isinstance(ziel, int):
+            gelesen.append(os.fstat(ziel).st_ino)
+        return echt(ziel)
+    monkeypatch.setattr(ci.os, "scandir", scandir)
+    fehler = []
+    assert ci._abstuerze_putzen(fehler) == 0 and not fehler
+    assert gelesen == [(ablage / "completed").stat().st_ino]
+    assert "absturzberichte: Grenze" in capsys.readouterr().out
+
+
 def test_absturzberichte_mit_umgebogenem_home_nie_die_echten(ci, monkeypatch, tmp_path):
     import types
     monkeypatch.setattr(ci.sys, "platform", "darwin")
     monkeypatch.setattr(ci.pwd, "getpwuid", lambda u: types.SimpleNamespace(pw_dir=str(tmp_path / "heim")))
     monkeypatch.setattr(ci, "HOME", tmp_path / "test-heim")
-    assert ci._absturz_ordner() is None
+    assert ci._absturz_heim() is None
+    (tmp_path / "heim").mkdir()
+    (tmp_path / "test-heim").symlink_to(tmp_path / "heim")   # 45147 M2: Link auf das echte Heim ist umgesetzt
+    monkeypatch.setattr(ci.os, "confstr", lambda n: str(tmp_path / "echt" / "T"))
+    assert ci._absturz_heim() is None and ci._klon_ordner_echt() is None
     monkeypatch.setattr(ci, "HOME", tmp_path / "heim")
-    assert ci._absturz_ordner() == tmp_path / "heim/Library/Application Support/Google/Chrome/Crashpad"
+    assert ci._absturz_heim() == tmp_path / "heim"
