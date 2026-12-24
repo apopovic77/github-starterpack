@@ -679,6 +679,38 @@ Pipeline nimmt einen eigenen Benutzer auf studio mit demselben `studio-ci`:
   Der Exit-Code ist das Ergebnis. Mit `--streng` gibt studio-test bei rc 255 (nicht erreichbar) oder 75
   (voll) diesen Wert zurück, die Pipeline rechnet dann selbst. rc 3: Umgebung nicht wie in Produktion.
 
+### Portal-Benutzer `agentos-portal` (Browser-Prüfungen, #8465)
+
+Die Browser-Prüfungen des Portals rechnen auf studio unter einem dritten Konto. Ihr Ergebnis zählt für ein
+Portal-Release (#8317), für kein anderes.
+
+- **Warum ein eigenes Konto:** `studio-ci` trennt Läufe desselben Benutzers nicht. Unter `agentos-release` könnte ein
+  Portal-Zweig, der noch nicht auf `main` steht, Arbeitsordner und Python-Umgebung der Takt-Suite ändern. Unter
+  `agentos-ci` testen alle Agenten.
+- **Rolle `portal`:** im Programm kein eigener Fall, also ein normaler Lauf. Er nimmt keine Takt-Sperre, weicht dem Takt (75
+  vor dem Start, 76 im Lauf) und darf nichts vormerken oder freigeben. Ein kurzer Lauf (`--kurz`, höchstens 300 s, eigener
+  Platz) rechnet auch neben einer Takt-Suite. Festgehalten in `tests/test_rolle_portal_8465.py`.
+- **Grenzen:** ein normaler Platz und der Kurzplatz, 8 GB je Lauf, 10 GB für Arbeitsbereiche. Einen zweiten Platz gibt es
+  erst nach einer Messung unter Last: studio hat 64 GB, dort läuft P3.
+- **Einrichten, prüfen, Rückweg** (als root auf studio, Ordner `devops-tools/studio-test`):
+  `portal-konto.sh einrichten < studio_portal_ed25519.pub`, `portal-konto.sh pruefen`, `portal-konto.sh entfernen`.
+  `pruefen` probiert die Sperren auch als das Konto selbst. `entfernen` lässt das Home liegen und zeigt, was darin ist.
+- **Zugang am Kern:** Schlüssel `~/.ssh/studio_portal_ed25519` von alex, 0600, `~/.ssh/config`:
+
+  ```
+  Host studio-portal
+    HostName localhost
+    Port 3342
+    User agentos-portal
+    ProxyJump arkturian
+    IdentityFile ~/.ssh/studio_portal_ed25519
+    IdentitiesOnly yes
+    UpdateHostKeys no
+  ```
+
+- **Benutzen:** nur das Release-Programm des Portals, mit `STUDIO_TEST_HOST=studio-portal studio-test --streng`. Unter alex
+  laufen auch die Agenten, das ist also eine Absprache und keine Sperre. Der Schlüssel erreicht nur dieses Konto.
+
 ### Git im Arbeitsbereich
 
 `.git` geht nie mit. Damit Tests mit `git ls-files` trotzdem laufen, schickt `studio-test` die Liste
