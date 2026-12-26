@@ -485,7 +485,9 @@ Der Betrieb kann alle `studio-test`-Läufe am Kern anhalten, etwa bei hoher Last
 
 Anlass: Am 02.12. hing auf studio das Dateisystem rechnerweit (auch `mount`, `top`, `launchctl`), bis der Watchdog den Rechner neu startete. Unsere Läufe waren Opfer, nicht Ursache. Sie sollen aber nicht mithängen und nichts nachschieben.
 - **a) Gesundheitsprobe im Gate** (`studio-ci`):
-  - Vor jedem Befehl laufen `stat` auf `~/ci` und `mount`, je mit 3 s Zeitgrenze, dazu die Zahl der Prozesse im Zustand U (Grenze 5).
+  - Vor dem Anlegen der Arbeitsordner prüft das Gate das Heimverzeichnis mit `stat`, die eingehängten Laufwerke mit `mount` und die Prozessliste mit `ps`. Vormerken und Freigeben bleiben ausgenommen.
+  - Ab fünf verschiedenen Prozessen im Zustand U prüft das Gate zweimal im Abstand von je zwei Sekunden nach (#8720). Sobald weniger als fünf der ursprünglichen PIDs in allen bisherigen Messungen in U waren, ist die Probe bestanden. Nur fünf oder mehr gemeinsame PIDs in allen drei Messungen sperren den Lauf. Kurze Spitzen beim Start mehrerer Programme haben vorher schon beim ersten Treffer die Ausweichrechnung ausgelöst.
+  - Jeder Befehl hat höchstens 3 s Wartezeit. Für die gesamte Probe einschließlich der Pausen gilt ein Zeitbudget von 9 s. Fehler und eine leere oder unlesbare Prozessliste sperren den Lauf. Gezählt werden Stichproben, die Zustände dazwischen sieht das Gate nicht.
   - Schlägt eins davon an, endet das Gate mit rc 255 und `studio-ci: ungesund, kein Lauf: <Grund>`.
   - Für studio-test und `suite.yml` heißt das „nicht erreichbar“: Sie rechnen selbst auf arkserver.
   - Ein Prüfprozess, der im Dateisystem hängt, wird nicht abgewartet.
@@ -496,7 +498,7 @@ Anlass: Am 02.12. hing auf studio das Dateisystem rechnerweit (auch `mount`, `to
   - `ping` endet mit 255, also rechnet auch die Release-Suite auf dem Runner.
   - `status` und `log` gehen weiter.
   - Freigeben: Datei löschen. Die Pause (siehe oben) geht der Sperre vor.
-- **Test:** `tests/test_studio_schutz_4758.py`, 17 Fälle.
+- **Test:** `tests/test_studio_schutz_4758.py` prüft auch wechselnde PIDs, dauerhaft gleiche PIDs und Zeitgrenzen. Rückweg für #8720 über die gesicherte Fassung von `studio-ci` (SHA-256 beginnt mit `2a1db064`) und `studio-test ping`. Der Client bleibt unverändert.
 
 ### Kundenbenutzer rechnen lokal (#7815, 20.12.2026)
 
