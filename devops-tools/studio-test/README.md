@@ -32,6 +32,7 @@ siehe unten), den nur der Runner erreicht. Dessen Exit-Code ist ein Pipeline-Erg
 ./devops test --detach                # Lauf-ID, nicht warten
 studio-test status <lauf-id>          # Stand
 studio-test log <lauf-id>             # volles Log
+studio-test stopp <lauf-id>           # eigenen Lauf auf studio beenden (#8759)
 studio-test --local                   # gleich lokal, gedrosselt (arkserver: agent-tests.slice, 3 Plätze; mac: agentos-schwer)
 studio-test ping                      # studio erreichbar, Plätze belegt
 studio-test --kurz                    # eigener Platz für Tests bis fünf Minuten
@@ -403,6 +404,34 @@ Bei einem alten Empfänger auf studio bleibt der bisherige Zielrechner erhalten.
 - **Anlass:** Am 16.12. riss um 03:44Z die Verbindung der Takt-Suite nach 10 min, der ganze Lauf war verloren.
 - Tests: `tests/test_halten_6989.py`.
 
+### Eigenen Lauf beenden (#8759, 26.12.2026)
+
+`studio-test stopp <lauf-id>` beendet einen hängenden Lauf auf studio (oder mac), mit und ohne `--detach`. Die Lauf-ID
+steht in der ersten Zeile der Ausgabe („Lauf <id> · Platz …“).
+
+| Ausgang | rc |
+|---|---|
+| beendet, Platz, Arbeitsbereich und `tmp` sind frei | 0 |
+| war schon zu Ende, oder sein Prozess ist ohne Ergebnis weg | 0 |
+| fremder Lauf, Lauf ohne Starter, Rolle `takt` | 4 |
+| unbekannte Lauf-ID | 3 |
+| nach 40 s noch nicht beendet | 1 |
+
+- **Starter:** Der Client schickt `von=<agent>` mit, es steht im Laufstand (`status`, Feld `von`). Der Name kommt aus dem
+  Bot-Home (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), sonst aus `CLOUD_SESSION_NAME`, `AGENT_NAME` oder tmux, nie aus dem
+  Benutzernamen. Ohne Namen läuft der Test wie bisher, lässt sich so aber nicht beenden.
+- **Grenze:** Alle Agenten eines Rechners nutzen denselben Schlüssel. Die Prüfung schützt vor Versehen, sie ist keine
+  Anmeldung.
+- **Weg:** derselbe wie beim Abriss (#6795), SIGTERM an die `pid` des Laufs. Status danach `abgebrochen`, rc 143.
+- **Richtige `pid`:** Der Laufprozess sperrt sein Log (`flock`) und schreibt erst danach die `pid`. Ist die Sperre frei,
+  gibt es ihn nicht mehr, und es geht kein Signal hinaus, auch wenn die `pid` neu vergeben ist. Seither steht die `pid`
+  auch bei Läufen ohne `--detach` im Stand, und `status` nennt auch sie `verloren`, wenn ihr Prozess weg ist.
+- **Takt-Suite:** läuft unter einem eigenen Benutzer, den Agenten nicht erreichen, und `stopp` lehnt in der Rolle `takt` ab.
+- **Grenze:** Meldet studio sich als ungesund (rc 255), geht auch `stopp` nicht.
+- **Reihenfolge beim Einspielen:** zuerst `studio-ci` auf studio, dann die Clients (Kern, mac). Ein altes `studio-ci` lehnt
+  `von=` ab („run: Argumente“), es startet dann nichts. **Rückweg** umgekehrt: zuerst die Clients, dann `studio-ci`.
+- Tests: `tests/test_stopp_8759.py`.
+
 ### Vorrang der Takt-Suite (#6518, 13.12.2026)
 
 Jeder Benutzer hat eigene Plätze. Ohne Abstimmung verdrängten Entwicklungsläufe (`agentos-ci`) die Takt-Suite (`agentos-release`), Teile liefen in die Grenze von 1800 s.
@@ -726,7 +755,7 @@ Git-Index ohne Verlauf. Dateien, die nicht übertragen wurden (etwa `.env`), feh
 
 ### Grenzen
 
-- **Gate:** Es erlaubt nur rsync als Empfänger in `~/ci/ws/<name>/` sowie `studio-ci run|status|log|ping`.
+- **Gate:** Es erlaubt nur rsync als Empfänger in `~/ci/ws/<name>/` sowie `studio-ci run|status|log|stopp|ping`.
   Es verhindert Shell, Portweiterleitung und Pfade außerhalb von `~/ci`. Ein Test ist trotzdem
   beliebiger Code. Die Trennung zum Rest von studio leistet allein der Benutzer `agentos-ci`.
 - **Plattform:** studio ist macOS auf arm64. Tests, die Linux brauchen (systemd, `/proc`, native

@@ -129,8 +129,9 @@ def test_client_reicht_halten_weiter(tmp_path, monkeypatch):
     (tmp_path / ".devops").mkdir()
     (tmp_path / ".devops" / "studio-test.conf").write_text("TEST_CMD=true\nTEST_SETUP=none\nTEST_DIR=.\n")
     monkeypatch.setattr(sys, "argv", ["studio-test", "--detach", "--halten", "900", "--teile", "6", "--", "-q"])
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/home/alex/.cloud-api-bots/Storage")
     assert st.main() == 0
-    assert " 1 teile=6 halten=900 -- true -q" in gesehen[-1][0]
+    assert " 1 teile=6 halten=900 von=Storage -- true -q" in gesehen[-1][0]      # von: #8759
     monkeypatch.setattr(sys, "argv", ["studio-test", "--halten", "900"])
     with pytest.raises(SystemExit) as e:
         st.main()

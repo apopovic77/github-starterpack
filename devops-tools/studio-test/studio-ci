@@ -6,7 +6,7 @@ Aufruf nur über den Zwangsbefehl in authorized_keys:
 
 Das Gate erlaubt genau zwei Dinge:
   1. rsync als Empfänger in ~/ci/ws/<arbeitsbereich>/ (keine Pfadoptionen, kein Senden)
-  2. studio-ci <run|kurz|status|log|ping> mit geprüften Argumenten
+  2. studio-ci <run|kurz|status|log|stopp|ping> mit geprüften Argumenten
 
 Grenze: Tests führen beliebigen Code des Repos aus, also auch Code als agentos-ci. Das Gate
 verhindert Shell, Portweiterleitung und Pfade außerhalb von ~/ci. Die Trennung zu allem anderen auf
@@ -106,6 +106,11 @@ HALTEN_RE = re.compile(r"^halten=([1-9][0-9]{0,3})$")
 HALTEN_VON, HALTEN_BIS = 60, 1800
 HALTEN_ANFANG_S = 90                          # bis zur ersten Nachfrage: kam die Lauf-ID nie an, fragt niemand
 HALTEN_INTERVALL = 5.0
+# #8759: Der Client nennt seinen Agenten, `stopp` beendet nur Läufe mit demselben Namen. Alle Agenten eines Rechners
+# nutzen denselben Schlüssel: Das schützt vor Versehen, es ist keine Anmeldung.
+VON_RE = re.compile(r"^von=([A-Za-z0-9][A-Za-z0-9._-]{0,80})$")
+STOPP_WARTEN_S = 40.0                         # TERM, KILL und Testdatenbanken brauchen zusammen höchstens etwa 25 s
+RC_FREMD = 4                                  # stopp abgelehnt: fremder Lauf, Lauf ohne Starter oder Takt-Suite
 PY_CANDIDATES = ["/opt/homebrew/bin/python3.13", "/opt/homebrew/bin/python3", "/usr/bin/python3"]
 RSYNC_CANDIDATES = ["/opt/homebrew/bin/rsync", "/usr/bin/rsync"]
 # #4758 (Cloud ae955d7c, 02.12.2026): Am 02.12. hing auf studio das Dateisystem rechnerweit (auch mount, top,
@@ -1484,15 +1489,46 @@ def angebot(args):
     return 0
 
 
+def lauf_anmelden(run_id, meta) -> int:
+    """Sperrt das Log des Laufs und schreibt danach die PID in seinen Stand (#6989, #8759). Die Sperre hält nur dieser
+    Prozess (der Deskriptor wird nicht vererbt), der Kernel löst sie an seinem Ende. Solange sie gehalten ist, gehört die
+    PID also zu diesem Lauf. Erst nach abbruch_vorbereiten() rufen: Ab der PID kann ein SIGTERM kommen."""
+    fd = os.open(RUNS / f"{run_id}.log", os.O_RDONLY | os.O_NOFOLLOW)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    meta["pid"] = os.getpid()
+    (RUNS / f"{run_id}.json").write_text(json.dumps(meta))
+    return fd
+
+
+def lauf_lebt(run_id) -> bool:
+    """Hält der Prozess dieses Laufs noch seine Sperre?"""
+    try:
+        fd = os.open(RUNS / f"{run_id}.log", os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
 def cmd_run(args, from_gate, kurz=False):
-    """run <arbeitsbereich> <unterordner|.> <setup> <timeout> <wartezeit> <detach 0|1> [teile=N] [halten=S] -- <befehl…>"""
+    """run <arbeitsbereich> <unterordner|.> <setup> <timeout> <wartezeit> <detach 0|1> [teile=N] [halten=S] [von=AGENT] -- <befehl…>"""
     if mac_rolle() and not mac_frei():
         die("Mac belegt, kein Lauf", RC_VORRANG)
     if "--" not in args:
         die("run: -- fehlt")
     i = args.index("--")
     head, command = args[:i], args[i + 1:]
-    teile, halten = 1, 0
+    teile, halten, von = 1, 0, None
+    if len(head) > 6 and head[-1].startswith("von="):
+        m = VON_RE.match(head.pop())
+        if not m:
+            die("run: von=<agent>")
+        von = m.group(1)
     if len(head) > 6 and head[-1].startswith("halten="):
         m = HALTEN_RE.match(head.pop())
         if not m or not HALTEN_VON <= int(m.group(1)) <= HALTEN_BIS:
@@ -1539,6 +1575,8 @@ def cmd_run(args, from_gate, kurz=False):
     run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
     meta = {"id": run_id, "ws": ws, "sub": sub, "cmd": command, "teile": teile, "start": time.time(),
             "status": "läuft"}
+    if von:
+        meta["von"] = von
     if mac_rolle():
         meta.update(ort="mac", timeout=timeout)
     if kurz:
@@ -1557,8 +1595,6 @@ def cmd_run(args, from_gate, kurz=False):
         devnull = os.open(os.devnull, os.O_RDONLY)
         os.dup2(devnull, 0)
         out = sys.stdout
-        meta["pid"] = os.getpid()                       # #6989: status erkennt einen Lauf, dessen Prozess weg ist
-        (RUNS / f"{run_id}.json").write_text(json.dumps(meta))
     else:
         out = Tee(sys.stdout, open(RUNS / f"{run_id}.log", "w", buffering=1))
         out.beim_fehler = lambda: client_weg(out)
@@ -1567,6 +1603,7 @@ def cmd_run(args, from_gate, kurz=False):
     if halten:
         waechter = NachfrageWaechter(_halten_marke(run_id), halten, lambda: nicht_mehr_gefragt(out)).start()
     try:
+        lebenszeichen = lauf_anmelden(run_id, meta)  # noqa: F841 (offen bis zum Ende des Prozesses)
         rc = execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out, teile)
     finally:
         if waechter is not None:
@@ -2225,6 +2262,46 @@ def cmd_log(args):
     return 0
 
 
+def cmd_stopp(args):
+    """stopp <lauf-id> von=<agent>: beendet einen eigenen Lauf über denselben Weg wie ein Abriss (#6795, #8759)."""
+    m = VON_RE.match(args[1]) if len(args) == 2 else None
+    if m is None or not RUN_RE.match(args[0]):
+        die("stopp <lauf-id> von=<agent>")
+    lauf, von = args[0], m.group(1)
+    if rolle() == "takt":
+        die("Läufe der Takt-Suite lassen sich so nicht beenden", RC_FREMD)
+    p = RUNS / f"{lauf}.json"
+    if not p.is_file():
+        die("unbekannter Lauf", 3)
+    d = _meta_lesen(p)
+    if d.get("status") == "läuft" and d.get("von") != von:
+        die(f"Lauf {lauf} hat {d['von']} gestartet, nicht {von}. Nur der Starter kann ihn beenden" if d.get("von") else
+            f"Lauf {lauf} nennt keinen Starter und lässt sich so nicht beenden", RC_FREMD)
+    gesendet = False
+    ende = time.monotonic() + STOPP_WARTEN_S
+    while d.get("status") == "läuft":
+        if d.get("pid"):                                # fehlt nur in den ersten Augenblicken nach dem Start
+            if not lauf_lebt(lauf):
+                d = _meta_lesen(p)                      # gerade eben fertig geworden?
+                if d.get("status") == "läuft":
+                    print(f"Lauf {lauf} läuft nicht mehr, sein Prozess ist ohne Ergebnis weg")
+                    return 0
+                break
+            if not gesendet:
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(d["pid"], signal.SIGTERM)
+                gesendet = True
+        if time.monotonic() >= ende:
+            die(f"Lauf {lauf} ist nach {STOPP_WARTEN_S:.0f} s noch nicht beendet, Stand mit status prüfen", 1)
+        time.sleep(0.2)
+        d = _meta_lesen(p)
+    if gesendet and d.get("status") == "abgebrochen":
+        print(f"Lauf {lauf} beendet, Platz frei")
+    else:
+        print(f"Lauf {lauf} war schon zu Ende: {d.get('status')}, rc {d.get('rc')}")
+    return 0
+
+
 def cmd_ping(_args):
     load = os.getloadavg()[0]
     busy = 0
@@ -2703,7 +2780,7 @@ def main(argv, from_gate=False):
         return gruppe_rechnen(*argv[1:], mac=argv[0] == "_mac")
     ensure_dirs()
     if not argv:
-        die("Befehl fehlt: run|kurz|status|log|ping|aufraeumen")
+        die("Befehl fehlt: run|kurz|status|log|stopp|ping|aufraeumen")
     cmd, args = argv[0], argv[1:]
     if cmd in ("run", "kurz", "mac-run", "mac-kurz"):
         if mac_rolle() != cmd.startswith("mac-"):
@@ -2711,7 +2788,7 @@ def main(argv, from_gate=False):
         cmd = cmd.split("-")[-1]
     table = {"angebot": angebot, "kurz": lambda a: cmd_run(a, from_gate, kurz=True),
              "run": lambda a: cmd_run(a, from_gate), "status": cmd_status, "log": cmd_log,
-             "ping": cmd_ping, "aufraeumen": cmd_aufraeumen}
+             "stopp": cmd_stopp, "ping": cmd_ping, "aufraeumen": cmd_aufraeumen}
     if cmd not in table:
         die(f"unbekannt: {cmd}")
     return table[cmd](args)

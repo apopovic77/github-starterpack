@@ -4,6 +4,7 @@
     studio-test [optionen] [-- testargumente]
     studio-test status <lauf-id>      Stand eines --detach-Laufs
     studio-test log <lauf-id>         dessen volles Log
+    studio-test stopp <lauf-id>       eigenen Lauf auf studio beenden, nur für den Agenten, der ihn gestartet hat (#8759)
     studio-test ping                  ist studio erreichbar, wie belegt
 
 Optionen:
@@ -113,6 +114,7 @@ KUNDEN_GRUPPE = "agentos-agents"
 # #6012 (#6001): Als root liefe die Testsuite als root. Ein `rm -f /dev/null` in einem Test löscht dann das Gerät am Kern
 # (10.12.2026, zweimal). studio-test bricht deshalb als root ab, bevor irgendetwas läuft, auf jedem Weg.
 ROOT_RC = 1
+FREMD_RC = 4              # #8759: stopp abgelehnt, derselbe Wert wie RC_FREMD in studio-ci
 # #4942: Rueckfall auf mac. Ein schwerer Job zugleich (agentos-schwer, #3924); ist die Sperre nach LOKAL_WARTEN_MIN
 # noch belegt, startet nichts und der Aufrufer bekommt 75 (spaeter erneut).
 SCHWER = Path(os.environ.get("STUDIO_TEST_SCHWER", str(HEIM / ".local" / "bin" / "agentos-schwer")))
@@ -153,6 +155,17 @@ def agent_name():
         except Exception:
             pass
     return os.environ.get("USER", "agent")
+
+
+def starter():
+    """Name des Agenten für `stopp` (#8759), oder None. Zuerst das Bot-Home: Es steht auch in Sitzungen ohne tmux, in
+    denen agent_name() nur den Benutzer kennt. Der Benutzername zählt nicht, ihn teilen sich alle Agenten."""
+    for k in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+        teile = Path(os.environ.get(k) or "/").parts
+        if ".cloud-api-bots" in teile[:-1]:
+            return slug(teile[teile.index(".cloud-api-bots") + 1])
+    name = agent_name()
+    return None if name == os.environ.get("USER", "agent") else slug(name)
 
 
 def slug(s):
@@ -797,12 +810,21 @@ def main():
         return ROOT_RC
     argv = sys.argv[1:]
     kunde = kundenbenutzer()
-    if kunde and argv and argv[0] in ("status", "log", "ping"):
+    if kunde and argv and argv[0] in ("status", "log", "stopp", "ping"):
         say(f"{KUNDE_ZEILE}, also kein {argv[0]} dort")
         return SPERR_RC
     if argv and argv[0] == "ping" and gesperrt() is not None:
         say(f"studio gesperrt: {gesperrt()}")
         return SPERR_RC
+    if argv and argv[0] == "stopp":
+        m = re.fullmatch(r"(mac-)?([0-9]{8}-[0-9]{6}-[a-f0-9]{6})", argv[1]) if len(argv) == 2 else None
+        if m is None:
+            sys.exit("studio-test: stopp <lauf-id>")
+        von = starter()
+        if von is None:
+            say("Agent nicht erkannt (weder Bot-Home noch AGENT_NAME noch tmux), stopp geht nur für eigene Läufe")
+            return FREMD_RC
+        return ssh(["studio-ci", "stopp", m.group(2), f"von={von}"], host=MAC_HOST if m.group(1) else HOST).returncode
     if argv and argv[0] in ("status", "log", "ping"):
         if (len(argv) == 2 and argv[0] in ("status", "log")
                 and re.fullmatch(r"mac-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}", argv[1])):
@@ -911,9 +933,10 @@ def main():
     say(f"Abgleich {dt:.1f} s → {'mac' if mac else 'studio'}:{ws}"
         + (f" · Versionen wie Produktion: {conf['abgleich']}" if conf.get("abgleich") else ""))
 
+    von = starter()
     remote = ["studio-ci", "kurz" if kurz else "run", ws, conf["sub"], conf["setup"], str(studio_timeout), str(conf["wait"]),
               "1" if detach else "0"] + ([f"teile={conf['teile']}"] if conf["teile"] > 1 else []) \
-        + ([f"halten={halten}"] if halten else []) + ["--"] + conf["cmd"] + extra
+        + ([f"halten={halten}"] if halten else []) + ([f"von={von}"] if von else []) + ["--"] + conf["cmd"] + extra
     if mac:
         remote[1] = "mac-" + remote[1]
     remote_str = " ".join(shlex.quote(x) for x in remote)
@@ -925,7 +948,8 @@ def main():
             return r.returncode
         run_id = ("mac-" if mac else "") + r.stdout.strip()
         print(run_id)
-        say(f"läuft im Hintergrund. Stand: studio-test status {run_id} · Log: studio-test log {run_id}")
+        say(f"läuft im Hintergrund. Stand: studio-test status {run_id} · Log: studio-test log {run_id}"
+            + (f" · Beenden: studio-test stopp {run_id}" if von else ""))
         return 0
     t0 = time.time()
     logpath = LOGDIR / f"{time.strftime('%Y%m%d-%H%M%S')}-{ws}.log"
