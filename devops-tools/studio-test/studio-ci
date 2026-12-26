@@ -1,0 +1,2721 @@
+#!/usr/bin/env python3
+"""studio-ci: Empfangsseite von `studio-test` auf studio (Benutzer agentos-ci). Issue #3999.
+
+Aufruf nur über den Zwangsbefehl in authorized_keys:
+    command="/Users/agentos-ci/bin/studio-ci gate",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty ssh-ed25519 …
+
+Das Gate erlaubt genau zwei Dinge:
+  1. rsync als Empfänger in ~/ci/ws/<arbeitsbereich>/ (keine Pfadoptionen, kein Senden)
+  2. studio-ci <run|kurz|status|log|ping> mit geprüften Argumenten
+
+Grenze: Tests führen beliebigen Code des Repos aus, also auch Code als agentos-ci. Das Gate
+verhindert Shell, Portweiterleitung und Pfade außerhalb von ~/ci. Die Trennung zu allem anderen auf
+studio leistet der Benutzer agentos-ci selbst (kein Admin, kein Zugriff auf fremde Bereiche).
+authorized_keys und dieses Skript gehören deshalb root und sind für agentos-ci nicht schreibbar.
+
+Grenzen je Lauf: Zeit höchstens 30 Minuten, für die Takt-Suite 45 Minuten (rc 124). Speicher aller Prozesse des Laufs zusammen höchstens
+STUDIO_CI_SPEICHER_GB, Vorgabe 8, gekappt auf 16 (rc 123, #4720). Die Speichergrenze setzt nur die Umgebung
+des Zwangsbefehls in authorized_keys, nicht der Aufrufer.
+"""
+import contextlib
+import errno
+import fcntl
+import fnmatch
+import hashlib
+import io
+import json
+import os
+import pwd
+import re
+import resource
+import select
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+HOME = Path.home()
+CI = HOME / "ci"
+WS = CI / "ws"
+CACHE = CI / "cache"
+RUNS = CI / "runs"
+SLOTS = CI / "slots"
+# Aufräumen (Cloud-release 0db191d8, studio-Systemplatte 14.12.2026): Der Client benennt den Arbeitsbereich nach
+# <agent>-<ordnername>, jeder neue Worktree-Name ist also ein eigener voller Arbeitsbereich (an diesem Tag 326 neue,
+# rund 22 GB). Die letzte Nutzung steht als Marke unter CI/ws-genutzt (_genutzt_pfad, folgt CI), außerhalb des
+# Arbeitsbereichs, weil rsync --delete darin aufräumt und das mtime des Ordners tiefe Änderungen nicht zeigt. Einen
+# gemeinsamen Arbeitsbereich je Agent und Repo gibt es bewusst nicht: Gegenproben laufen aus zwei Worktrees
+# gleichzeitig (alt gegen neu) und würden sich überschreiben.
+AUFRAEUMEN_TAGE = 3              # Läufe und Arbeitsbereiche ohne Nutzung
+CACHE_TAGE = 7                   # venv- und node-Caches ohne Nutzung; jede Nutzung setzt die Zeit (_cache_nehmen)
+AUFRAEUMEN_WARTEN_S = 60 * 60    # so lange wartet das Aufräumen auf eine rechnende Takt-Suite, danach der nächste Lauf
+WS_GRENZE_GB_VORGABE = 40.0      # alle Arbeitsbereiche zusammen, darüber gehen die am längsten ungenutzten
+WS_SCHONFRIST_S = 2 * 3600       # ein eben genutzter Arbeitsbereich bleibt auch über der Grenze
+MAX_SLOTS = int(os.environ.get("STUDIO_CI_SLOTS", "3"))
+NICE = int(os.environ.get("STUDIO_CI_NICE", "10"))
+MAX_TIMEOUT = 30 * 60
+MAX_TAKT_TIMEOUT = 45 * 60
+MAC_TIMEOUT = 10 * 60           # gemeinsame Bausperre einschließlich Einrichtung (#6836)
+KURZ_TIMEOUT = 300
+KURZ_TEILE = 4
+# #6518: Vorrang der Takt-Suite. Jeder Benutzer hat eigene Plaetze (~/ci/slots), die Takt-Suite (eigener Benutzer)
+# und die Entwicklungslaeufe wissen sonst nichts voneinander. Waehrend eines Laufs mit Rolle `takt`
+# (aus dem Zwangsbefehl) haelt der Lauf eine geteilte Sperre auf VORRANG_DATEI. Ein neuer
+# Entwicklungslauf prueft sie mit einer exklusiven Probe: Ist sie gehalten, startet er nicht (rc 75), und der Client
+# rechnet wie bei vollen Plaetzen auf arkserver. Laufende lange Tests weichen mit rc 76. Halten kann ein
+# Entwicklungslauf die Takt-Suite nicht: Sie nimmt die geteilte Sperre ohne zu warten und laeuft auch ohne sie.
+VORRANG_WARTEN_S = 5.0
+VORRANG_DATEI = Path(os.environ.get("STUDIO_CI_VORRANG", "/Users/Shared/agentos-ci/takt.lock"))
+RC_VORRANG = 75
+RC_VERDRAENGT = 76
+TAKT_GRUND = ("Takt-Suite laeuft auf studio oder wird vorbereitet, Entwicklungslaeufe warten bis zu ihrem Ende (#6518). Lauf nicht "
+              "begonnen (rc 75): ohne --detach rechnet der Client ihn auf arkserver, mit --detach spaeter erneut starten")
+# Speichergrenze je Lauf (#4720): RSS aller Prozesse des Laufs zusammen. Am 26.11. und 02.12.2026 wuchs je ein
+# Lauf auf über 19 GB, auf einem Rechner, den wir mit P3 teilen.
+SPEICHER_GB_VORGABE = 8.0
+MAX_SPEICHER_GB = 16.0
+MIN_SPEICHER_GB = 0.05
+SPEICHER_INTERVALL = 2.0
+TERM_WARTEN_S = 5.0
+RC_SPEICHER = 123
+# #6795 (Cloud-release, 15.12.2026): Ohne --detach haengt ein Lauf am ssh-Kanal ohne pty. Reisst er ab (Job in GitHub
+# abgebrochen), schickt sshd kein Signal, und studio-ci merkte es erst beim naechsten Schreiben; bis dahin hielt es
+# Platz und Arbeitsbereich, danach blieben die Teile als Waisen stehen. Gemessen auf studio am 15.12. 13:12Z: binnen
+# 0,5 s nach dem Abriss ist getppid() 1 und poll() auf stdout meldet POLLHUP (Linux: POLLERR).
+RC_ABBRUCH = 143                              # Lauf abgebrochen: Signal an studio-ci oder Client weg
+ABRISS_INTERVALL = 0.5
+ABRISS_EREIGNISSE = select.POLLHUP | select.POLLERR | select.POLLNVAL
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+RUN_RE = re.compile(r"^[0-9]{8}-[0-9]{6}-[0-9a-f]{6}$")
+REL_RE = re.compile(r"^(?!/)(?!.*\.\.)[A-Za-z0-9._/-]{0,200}$")
+GLOB_RE = re.compile(r"^(?!/)(?!.*\.\.)[A-Za-z0-9._/*?\[\]-]{1,200}$")
+TEILE_RE = re.compile(r"^teile=([1-9]|1[0-6])$")
+# #7638: So viel länger als der kürzeste darf der längste Teil voraussichtlich rechnen, bevor neu verteilt wird.
+DAUER_SPANNE = 1.1
+# #6989 (Cloud-release, 16.12.2026): Die Takt-Suite hing rund 30 min an einer ssh-Verbindung, ein Netzaussetzer von einer
+# Minute kostete den ganzen Lauf. Losgeloest (--detach) ueberlebt er das, hielte nach einem abgebrochenen Takt aber Platz und
+# Vorrang bis zum Zeitlimit. Mit halten=S lebt er deshalb nur, solange jemand nach ihm fragt (status oder log).
+HALTEN_RE = re.compile(r"^halten=([1-9][0-9]{0,3})$")
+HALTEN_VON, HALTEN_BIS = 60, 1800
+HALTEN_ANFANG_S = 90                          # bis zur ersten Nachfrage: kam die Lauf-ID nie an, fragt niemand
+HALTEN_INTERVALL = 5.0
+PY_CANDIDATES = ["/opt/homebrew/bin/python3.13", "/opt/homebrew/bin/python3", "/usr/bin/python3"]
+RSYNC_CANDIDATES = ["/opt/homebrew/bin/rsync", "/usr/bin/rsync"]
+# #4758 (Cloud ae955d7c, 02.12.2026): Am 02.12. hing auf studio das Dateisystem rechnerweit (auch mount, top,
+# launchctl), bis der Watchdog den Rechner neu startete. Wir legen deshalb vor jedem Befehl eine Gesundheitsprobe
+# ein (a) und starten Läufe mit Hintergrund-QoS für CPU und Platte (b).
+GESUND_TIMEOUT_S = 3.0
+# {HOME} statt ~/ci: Die Probe läuft vor ensure_dirs(). stat ohne BSD-Optionen und mount aus /sbin oder /bin, damit die
+# Tests auch unter Linux (arkserver) laufen; die Ausgabe wird ohnehin verworfen (Cloud-Security M1, #4758).
+MOUNT = next((p for p in ("/sbin/mount", "/bin/mount") if os.path.exists(p)), "/sbin/mount")
+GESUND_PROBEN = [["/usr/bin/stat", "{HOME}"], [MOUNT]]
+PS_U = ["/bin/ps", "-axo", "pid=,stat="]
+U_GRENZE = 5                                  # so viele identische PIDs in U bei allen drei Messungen
+U_ABSTAND_S = 2.0
+GESUND_GESAMT_S = 9.0                         # bisher 3 x 3 s, studio-test angebot wartet 10 s
+RC_UNGESUND = 255                             # wie "nicht erreichbar": studio-test und Pipeline rechnen selbst
+TASKPOLICY = "/usr/sbin/taskpolicy"
+# -c utility: niedrigere QoS als Jaschas Arbeit, aber auf allen Kernen. Nicht -b (Hintergrund): Das legt die Läufe unter
+# macOS auf die Effizienzkerne und drosselt die Platte stark. Die Takt-Suite brauchte am 02.12. so über 30 min statt
+# 9 min (Takt 23, rc 124 bei 71–82 %).
+TASKPOLICY_ARGS = ["-c", "utility"]
+BREW_PATH = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+
+def die(msg, code=2):
+    sys.stderr.write(f"studio-ci: {msg}\n")
+    sys.exit(code)
+
+
+def first_existing(paths):
+    for p in paths:
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def _probe(cmd, mit_ausgabe=False, *, bis=None):
+    """(ok, ausgabe, grund). Wartet hoechstens GESUND_TIMEOUT_S. Ein Kind, das im Dateisystem haengt, laesst sich
+    oft nicht beenden: Dann wird nicht auf es gewartet, nur gemeldet."""
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE if mit_ausgabe else subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        return False, "", f"{cmd[0]} nicht ausführbar ({type(e).__name__})"
+    try:
+        timeout = GESUND_TIMEOUT_S if bis is None else min(GESUND_TIMEOUT_S, max(0.0, bis - time.monotonic()))
+        aus, _ = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            p.kill()
+        except OSError:
+            pass
+        return False, "", f"{os.path.basename(cmd[0])} antwortet nicht in {timeout:g} s"
+    if p.returncode != 0:
+        return False, "", f"{os.path.basename(cmd[0])} rc={p.returncode}"
+    return True, (aus or b"").decode("utf-8", "replace"), ""
+
+
+def ungesund():
+    """#4758 a: Grund, wenn studio gerade nicht rechnen sollte, sonst None."""
+    bis = time.monotonic() + GESUND_GESAMT_S
+    for cmd in GESUND_PROBEN:
+        ok, _aus, grund = _probe([str(HOME) if x == "{HOME}" else x for x in cmd])
+        if not ok:
+            return grund
+
+    # #8720: Beim Start einer Suite warten oft viele verschiedene Prozesse kurz auf die Platte.
+    # Nur die PIDs zählen, die in jeder Stichprobe in U stehen. Im Normalfall genügt ein ps.
+    gemeinsam = None
+    for runde in range(3):
+        if runde:
+            if time.monotonic() + U_ABSTAND_S >= bis:
+                return "Zeitgrenze der Gesundheitsprobe vor dem Nachmessen erreicht"
+            time.sleep(U_ABSTAND_S)
+        if time.monotonic() >= bis:
+            return "Zeitgrenze der Gesundheitsprobe vor ps erreicht"
+        ok, aus, grund = _probe(PS_U, mit_ausgabe=True, bis=bis)
+        if not ok:
+            return grund
+        if time.monotonic() >= bis:
+            return "Zeitgrenze der Gesundheitsprobe bei ps erreicht"
+        zeilen = [z.split() for z in aus.splitlines() if z.strip()]
+        if not zeilen or any(len(z) != 2 or not z[0].isdecimal() for z in zeilen):
+            return "ps liefert keine lesbare Prozessliste"
+        jetzt = {int(pid) for pid, status in zeilen if status.startswith("U")}
+        gemeinsam = jetzt if gemeinsam is None else gemeinsam & jetzt
+        if len(gemeinsam) < U_GRENZE:
+            return None
+    return f"{len(gemeinsam)} Prozesse im Zustand U bei allen drei Messungen (Grenze {U_GRENZE})"
+
+
+def mit_vorrang(cmd, kurz=False):
+    """#4758 b: Läufe mit Utility-QoS und nice starten, Jaschas Arbeit geht vor."""
+    if kurz:
+        # Auch Vorbereitung, Paketinstallation und Kinder erben die Hintergrundpriorität.
+        vorne = [TASKPOLICY, "-b"] if sys.platform == "darwin" else []
+        return vorne + ["/usr/bin/nice", "-n", "19"] + cmd
+    vorne = [TASKPOLICY] + TASKPOLICY_ARGS if os.path.exists(TASKPOLICY) else []
+    return vorne + ["/usr/bin/nice", "-n", str(NICE)] + cmd
+
+
+def ensure_dirs():
+    """Ordner der Reihe nach anlegen; vor jedem prüfen, dass er kein Link ist (#37 M2b: sonst entstünden die Ordner
+    darunter im Ziel des Links)."""
+    for d in (CI, WS, CACHE, CACHE / "venv", CACHE / "node", RUNS, SLOTS, _dauer_pfad(), _genutzt_pfad()):
+        if d.is_symlink():
+            die(f"{d.name} ist ein Link")
+        d.mkdir(parents=d == CI, exist_ok=True, mode=0o700)
+
+
+def _dauer_pfad() -> Path:
+    return CI / "dauer"                     # #7638: gemessene Testdauer je Arbeitsbereich
+
+
+def _genutzt_pfad() -> Path:
+    return CI / "ws-genutzt"
+
+
+def _genutzt_ordner() -> int:
+    return os.open(str(_genutzt_pfad()), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def _marke_pruefen(fd: int, name: str, ordner: int, art: int, warten: bool) -> str:
+    """"ok", "neu" (eben entfernt oder ersetzt: neu öffnen) oder "belegt". Nur eine eigene reguläre Datei ist eine
+    Marke (#37: keine FIFO, kein Hardlink auf Fremdes); st_nlink 0 heißt, ein Aufräumer hat sie gerade entfernt."""
+    datei = os.fstat(fd)
+    if not stat.S_ISREG(datei.st_mode) or datei.st_nlink > 1:
+        raise OSError(errno.EINVAL, "Marke ist keine eigene Datei")
+    if datei.st_nlink == 0:
+        return "neu"
+    try:
+        fcntl.flock(fd, art if warten else art | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return "belegt"
+    try:
+        pfad = os.stat(name, dir_fd=ordner, follow_symlinks=False)
+    except FileNotFoundError:
+        return "neu"
+    datei = os.fstat(fd)
+    if datei.st_nlink == 0 or (pfad.st_dev, pfad.st_ino) != (datei.st_dev, datei.st_ino):
+        return "neu"
+    if datei.st_nlink != 1:
+        raise OSError(errno.EINVAL, "Marke ist keine eigene Datei")
+    return "ok"
+
+
+def _marke(name: str, art: int, warten: bool = True):
+    """Marke von `name` ohne Linkfolge öffnen und sperren (#37 M1/M2): geteilt für Sync und Lauf, exklusiv für den
+    Aufräumer. Hat ein Aufräumer sie eben entfernt oder zeigt der Name auf eine andere Datei, wird neu geöffnet.
+    None, wenn belegt (nur warten=False). Ein Link, eine FIFO oder ein Hardlink wirft."""
+    ordner = _genutzt_ordner()
+    try:
+        while True:
+            # O_NONBLOCK: eine FIFO an dieser Stelle blockiert das Öffnen nicht; sie wird gleich abgelehnt.
+            fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=ordner)
+            try:
+                stand = _marke_pruefen(fd, name, ordner, art, warten)
+            except BaseException:
+                os.close(fd)
+                raise
+            if stand == "ok":
+                return fd
+            os.close(fd)
+            if stand == "belegt":
+                return None
+    finally:
+        os.close(ordner)
+
+
+def _marke_loeschen(name: str) -> None:
+    ordner = _genutzt_ordner()
+    try:
+        os.unlink(name, dir_fd=ordner)              # unlink folgt keinem Link
+    except FileNotFoundError:
+        pass
+    finally:
+        os.close(ordner)
+
+
+def genutzt(name: str) -> int:
+    """Nutzung festhalten (Inhalt und mtime der Marke) und die Marke geteilt sperren. Der Aufrufer hält den fd, solange
+    er den Arbeitsbereich nutzt; der Aufräumer überspringt ihn so lange. Eine leere Marke legt nur der Aufräumer an."""
+    try:
+        fd = _marke(name, fcntl.LOCK_SH)
+        os.pwrite(fd, b"1", 0)
+        os.utime(fd)
+    except OSError as e:
+        die(f"Marke für {name} nicht nutzbar ({type(e).__name__})")
+    return fd
+
+
+# --------------------------------------------------------------------------- Gate
+
+RSYNC_OK_LONG = {"--server", "--delete", "--delete-during", "--delete-after", "--delete-delay",
+                 "--ignore-errors", "--numeric-ids", "--safe-links", "--no-implied-dirs"}
+RSYNC_OK_VALUE = re.compile(r"^--(max-size|timeout|modify-window)=[0-9]+[kKmMgG]?$")
+
+
+def gate():
+    raw = os.environ.get("SSH_ORIGINAL_COMMAND", "").strip()
+    vorlauf = os.environ.get("STUDIO_CI_ROLLE") == "vorlauf"
+    if not raw and not vorlauf:
+        die("keine interaktive Sitzung", 1)
+    try:
+        argv = shlex.split(raw)
+    except ValueError:
+        die("Vorlauf nicht erlaubt" if vorlauf else "Befehl nicht lesbar")
+    if vorlauf and argv != ["studio-ci", "ping"]:
+        if argv[:2] != ["studio-ci", "vormerken"] or not vormerk_befehl(argv[1:]):
+            die("Vorlauf nicht erlaubt")
+    if argv[:2] in (["studio-ci", "vormerken"], ["studio-ci", "freigeben"]):
+        sys.exit(vormerkung(argv[1:]))
+    grund = ungesund()
+    if grund:
+        die(f"ungesund, kein Lauf: {grund}", RC_UNGESUND)
+    if argv and argv[0] in ("rsync", "/usr/bin/rsync", "/opt/homebrew/bin/rsync"):
+        if mac_rolle() and not mac_frei():
+            die("Mac belegt, kein Abgleich", RC_VORRANG)
+        gate_rsync(argv[1:])
+    elif argv and argv[0] in ("studio-ci", str(Path(__file__).resolve())):
+        sys.exit(main(argv[1:], from_gate=True) or 0)
+    else:
+        die("nicht erlaubt: " + (argv[0] if argv else ""))
+
+
+def gate_rsync(args):
+    if "--server" not in args or "--sender" in args:
+        die("rsync nur als Empfänger")
+    # Letztes Argument ist das Ziel, davor steht ".".
+    if len(args) < 3 or args[-2] != ".":
+        die("rsync: unerwartete Argumente")
+    dest = args[-1].rstrip("/")
+    m = re.fullmatch(r"ws/([A-Za-z0-9][A-Za-z0-9._-]{0,80})", dest)
+    if not m:
+        die("rsync: Ziel nur ws/<arbeitsbereich>")
+    for a in args[:-2]:
+        if a in RSYNC_OK_LONG or RSYNC_OK_VALUE.match(a):
+            continue
+        # Kurzoptionen im Server-Modus, z. B. -logDtprze.iLsfxCIvu (nach "e." folgen Fähigkeiten, kein Pfad).
+        if re.fullmatch(r"-[A-Za-z]+(\.[A-Za-z]*)?", a):
+            continue
+        die(f"rsync: Option nicht erlaubt: {a}")
+    ensure_dirs()
+    sperre = genutzt(m.group(1))                    # vor dem Anlegen: ein laufender Aufräumer ist dann fertig
+    (WS / m.group(1)).mkdir(exist_ok=True, mode=0o700)
+    os.set_inheritable(sperre, True)                # rsync hält die Sperre bis zu seinem Ende (#37 M1)
+    rsync = first_existing(RSYNC_CANDIDATES)
+    os.chdir(CI)
+    os.execv(rsync, [rsync] + args[:-1] + [dest + "/"])
+
+
+# --------------------------------------------------------------------------- Umgebung
+
+def sha_files(base: Path, names):
+    h = hashlib.sha256()
+    for n in names:
+        p = base / n
+        if p.is_file():
+            h.update(n.encode() + b"\0" + p.read_bytes() + b"\0")
+    return h.hexdigest()[:16]
+
+
+class Lock:
+    """Exklusive Sperre über eine eigene reguläre Datei. Geöffnet ohne Linkfolge, ohne Kürzen und ohne Warten auf eine
+    FIFO; ein Link, eine FIFO oder ein Hardlink wirft. Entfernt der Aufräumer die Datei, während wir warten (#6698),
+    sperrt der Wartende danach die neue: sonst kämen zwei Läufe zugleich hinein."""
+
+    def __init__(self, path: Path, kennung: str = "", beim_warten=None):
+        self.path = path
+        self.fd = None
+        self.kennung = kennung if RUN_RE.match(kennung or "") else ""
+        self.beim_warten = beim_warten
+
+    @staticmethod
+    def halter(fd: int) -> str:
+        """Lauf-ID, die der Halter in die Sperrdatei geschrieben hat (#6795), sonst „unbekannt“."""
+        try:
+            text = os.pread(fd, 64, 0).decode("ascii", "replace").strip()
+        except OSError:
+            return "unbekannt"
+        return text if RUN_RE.match(text) else "unbekannt"
+
+    def _sperren(self, fd: int) -> None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if self.beim_warten is not None:
+                self.beim_warten(self.halter(fd))
+        fcntl.flock(fd, fcntl.LOCK_EX)
+
+    @staticmethod
+    def _eigene(st) -> None:
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink > 1:
+            raise OSError(errno.EINVAL, "Sperrdatei ist keine eigene Datei")
+
+    def __enter__(self):
+        while True:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            try:
+                self._eigene(os.fstat(fd))
+                self._sperren(fd)
+                offen = os.fstat(fd)
+                try:
+                    pfad = os.stat(self.path, follow_symlinks=False)
+                except FileNotFoundError:
+                    pfad = None
+                if offen.st_nlink > 0 and pfad is not None and (pfad.st_dev, pfad.st_ino) == (offen.st_dev,
+                                                                                           offen.st_ino):
+                    self._eigene(offen)
+                    self.fd = fd
+                    if self.kennung:                # #6795: wer haelt, steht in der Datei
+                        os.ftruncate(fd, 0)
+                        os.pwrite(fd, self.kennung.encode(), 0)
+                    return self
+            except BaseException:
+                os.close(fd)
+                raise
+            os.close(fd)                            # entfernt oder ersetzt: neu öffnen (gibt die Sperre frei)
+
+    def __exit__(self, *a):
+        try:
+            if self.kennung:
+                os.ftruncate(self.fd, 0)
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+        finally:
+            os.close(self.fd)
+            self.fd = None
+
+
+def log(out, msg):
+    out.write(f"studio-ci: {msg}\n")
+    out.flush()
+
+
+def repo_conf(root: Path) -> dict:
+    """Liest .devops/studio-test.conf aus dem Arbeitsbereich (nur KEY=Wert, nichts wird ausgeführt)."""
+    conf = {}
+    p = root / ".devops" / "studio-test.conf"
+    if p.is_file():
+        for line in p.read_text(errors="replace").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                conf[k.strip()] = v.strip()
+    return conf
+
+
+PIP_SPEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(\[[A-Za-z0-9,._-]+\])?([<>=!~]=?[A-Za-z0-9.*+_-]+(,[<>=!~]=?[A-Za-z0-9.*+_-]+)*)?$")
+
+
+PYVER_RE = re.compile(r"^3\.[0-9]{1,2}$")
+FREEZE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*==[A-Za-z0-9.+!_-]+$")
+
+
+def pick_python(want: str, out):
+    """Python wie in Produktion (z. B. 3.11), sonst das neueste vorhandene."""
+    if want and PYVER_RE.match(want):
+        for base in ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"):
+            cand = f"{base}/python{want}"
+            if os.path.exists(cand):
+                return cand
+        log(out, f"Python {want} wie in Produktion fehlt auf studio, nehme {first_existing(PY_CANDIDATES)}")
+    return first_existing(PY_CANDIDATES)
+
+
+def read_abgleich(root: Path):
+    """Von studio-test mitgeschickt: .studio-test/python und .studio-test/constraints.txt (pip freeze der
+    Produktions-venv auf arkserver). Nur Zeilen Paket==Version werden genommen."""
+    d = root / ".studio-test"
+    want = (d / "python").read_text().strip() if (d / "python").is_file() else ""
+    cons = []
+    if (d / "constraints.txt").is_file():
+        cons = [ln.strip() for ln in (d / "constraints.txt").read_text(errors="replace").splitlines()
+                if FREEZE_RE.match(ln.strip())]
+    return want, sorted(set(cons))
+
+
+def pkg_name(spec: str) -> str:
+    m = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)", spec)
+    return re.sub(r"[-_.]+", "-", m.group(1)).lower() if m else ""
+
+
+TEST_REQ = ("requirements-test.txt", "requirements-dev.txt")
+# Fassungen des Repos (#5310): liegt sie neben den requirements, installiert jede Test-venv mit `-c`, wie die
+# Deploys (cloud-api #5282). Sie geht in den Cache-Schlüssel ein und gilt auch ohne Paketstände aus Produktion.
+REPO_CONSTRAINTS = "constraints.txt"
+
+
+def repo_constraints(workdir: Path):
+    """Inhalt der constraints.txt des Repos im Testordner, sonst None."""
+    p = workdir / REPO_CONSTRAINTS
+    return p.read_text(errors="replace") if p.is_file() else None
+
+
+def test_pins(workdir: Path, extra) -> set:
+    """Namen der Testwerkzeuge, die das Repo selbst festlegt (requirements-test/-dev, TEST_PIP). Für sie gilt
+    die Version des Repos, nicht die der Produktion (dort steht z. B. ein neueres pytest)."""
+    names = {pkg_name(x) for x in extra} | {"pytest-xdist"}
+    for r in TEST_REQ:
+        f = workdir / r
+        if f.is_file():
+            for ln in f.read_text(errors="replace").splitlines():
+                ln = ln.split("#", 1)[0].strip()
+                if ln and not ln.startswith("-"):
+                    names.add(pkg_name(ln))
+    names.discard("")
+    # Was das Repo zur Laufzeit braucht, bleibt in der Version der Produktion, auch wenn es zusätzlich in
+    # requirements-test steht (Hinweis Cloud-Operator).
+    for r in ("requirements.txt", "requirements.lock"):
+        f = workdir / r
+        if f.is_file():
+            for ln in f.read_text(errors="replace").splitlines():
+                ln = ln.split("#", 1)[0].strip()
+                if ln and not ln.startswith("-"):
+                    names.discard(pkg_name(ln))
+    return names
+
+
+_CACHES_IN_NUTZUNG: list = []     # Deskriptoren, offen bis zum Ende des Laufs, auch über exec (gruppe_rechnen)
+
+
+def _cache_nehmen(d: Path) -> None:
+    """Eine venv oder node_modules für diesen Lauf nehmen: Zeit am Ordner setzen und ihn bis zum Ende des Prozesses
+    geteilt sperren. Der Aufrufer hält die Sperre des Schlüssels (`<schlüssel>.lock`), der Aufräumer nimmt beide exklusiv.
+    Bis 24.12.2026 fehlte beides: Der Aufräumer sah nur die Bauzeit und löschte die Umgebung einer laufenden Takt-Suite
+    (Lauf 51524985158, #8184)."""
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    fcntl.flock(fd, fcntl.LOCK_SH)
+    os.utime(fd)
+    _CACHES_IN_NUTZUNG.append(fd)
+
+
+def prepare_python(workdir: Path, req_files, out, extra_pip=(), root: Path = None):
+    want, cons = read_abgleich(root or workdir)
+    streng = ((root or workdir) / ".studio-test" / "streng").is_file()
+    py = pick_python(os.environ.get("STUDIO_CI_PYTHON", "") or want, out)
+    ver = subprocess.run([py, "-c", "import sys;print('%d.%d'%sys.version_info[:2])"],
+                         capture_output=True, text=True).stdout.strip()
+    present = [r for r in req_files if (workdir / r).is_file()]
+    if "requirements.lock" in present and "requirements.txt" in present:
+        # Mit Lockdatei installiert die CI nur diese (issue-api #2140); requirements.txt ist dann ungenau.
+        present.remove("requirements.txt")
+    extra = sorted(set(extra_pip))
+    pins = test_pins(workdir, extra)
+    weg = sorted(c for c in cons if pkg_name(c) in pins)
+    cons = [c for c in cons if pkg_name(c) not in pins]
+    if weg:
+        log(out, f"Testwerkzeuge in der Version des Repos statt der Produktion: {', '.join(weg)}")
+    if streng:
+        # Streng (Release-Tor): genau die Pakete der Produktion, sonst Fehler statt Weiterbau ohne Vorgabe.
+        if not cons:
+            log(out, "streng: keine Versionen aus Produktion mitgeschickt")
+            raise SystemExit(3)
+        if want and ver != want:
+            log(out, f"streng: Python {want} wie in Produktion fehlt auf studio (hier {ver})")
+            raise SystemExit(3)
+    repo_cons = repo_constraints(workdir)
+    if repo_cons is not None:
+        zeilen = [ln for ln in (x.split("#", 1)[0].strip() for x in repo_cons.splitlines()) if ln]
+        log(out, f"constraints.txt des Repos: {len(zeilen)} Zeilen, gilt für jede Installation")
+    # Fehlt die Datei, trägt sha_files nichts bei: Der Schlüssel bleibt für Repos ohne sie wie bisher.
+    key = f"py{ver}-" + hashlib.sha256((sha_files(workdir, present + [REPO_CONSTRAINTS]) + "|" + " ".join(extra)
+                                        + "|" + "\n".join(cons)).encode()).hexdigest()[:16]
+    venv = CACHE / "venv" / key
+    with Lock(CACHE / "venv" / f"{key}.lock"):
+        if not (venv / ".fertig").exists():
+            t0 = time.time()
+            log(out, f"neue Python-Umgebung {key} (Python {ver}, {len(cons)} Versionen aus Produktion)")
+            ok = build_venv(py, venv, workdir, present, extra, cons, out, repo_cons)
+            if not ok and cons and streng:
+                shutil.rmtree(venv, ignore_errors=True)
+                log(out, "streng: Die Versionen aus Produktion passen nicht zu diesem Stand, Abbruch")
+                raise SystemExit(3)
+            if not ok and cons:
+                log(out, "Versionen aus Produktion passen nicht zu diesem Stand, baue ohne Vorgabe"
+                         + (" (Fassungen des Repos gelten weiter)" if repo_cons is not None else ""))
+                ok = build_venv(py, venv, workdir, present, extra, [], out, repo_cons)
+                if ok:
+                    (venv / ".ohne-abgleich").write_text("1")
+            if not ok:
+                shutil.rmtree(venv, ignore_errors=True)
+                raise SystemExit(1)
+            (venv / ".fertig").write_text(str(int(time.time())))
+            log(out, f"Python-Umgebung fertig in {time.time() - t0:.0f} s")
+        elif (venv / ".ohne-abgleich").exists():
+            if streng:
+                log(out, "streng: Die Umgebung im Cache ist ohne Versionen aus Produktion gebaut, Abbruch")
+                raise SystemExit(3)
+            log(out, "Hinweis: Umgebung ohne Versionen aus Produktion (sie passten nicht zu diesem Stand)")
+        _cache_nehmen(venv)
+    if cons:
+        log(out, f"Python {ver}, {len(cons)} Pakete in der Version der Produktion")
+    return {"VIRTUAL_ENV": str(venv), "PATH": f"{venv}/bin:" + BREW_PATH}
+
+
+def build_venv(py, venv: Path, workdir: Path, present, extra, cons, out, repo_cons=None) -> bool:
+    shutil.rmtree(venv, ignore_errors=True)
+    subprocess.run([py, "-m", "venv", str(venv)], check=True)
+    pip = [str(venv / "bin" / "python"), "-m", "pip", "install", "-q", "--disable-pip-version-check"]
+    subprocess.run(pip + ["-U", "pip", "wheel"], check=True, stdout=out, stderr=out)
+    if cons:
+        cfile = venv / "constraints.txt"
+        cfile.write_text("\n".join(cons) + "\n")
+        pip = pip + ["-c", str(cfile)]
+    if repo_cons is not None:
+        # Kopie in der venv: Sie zeigt später, womit gebaut wurde, und hängt nicht am Arbeitsbereich.
+        rfile = venv / "constraints-repo.txt"
+        rfile.write_text(repo_cons)
+        pip = pip + ["-c", str(rfile)]
+    for r in present:
+        rc = subprocess.run(pip + ["-r", str(workdir / r)], stdout=out, stderr=out).returncode
+        if rc != 0:
+            log(out, f"pip install -r {r} fehlgeschlagen (rc={rc})")
+            return False
+    # Die Vorgabe gilt auch hier: Steht pytest in der Produktions-venv, kommt dessen Version (gewollt).
+    rc = subprocess.run(pip + ["pytest", "pytest-xdist"] + list(extra), stdout=out, stderr=out).returncode
+    if rc != 0:
+        log(out, f"pip install pytest/TEST_PIP fehlgeschlagen (rc={rc})")
+        return False
+    return True
+
+
+
+# #7423: Browser für Playwright, nur für Repos, die sie in .devops/studio-test.conf verlangen (TEST_BROWSER). Der Cache
+# liegt je Benutzer unter ~/ci/cache, denn HOME ist je Lauf leer. Ohne den Schlüssel ändert sich nichts, die Takt-Suite
+# der cloud-api braucht keinen Browser. Seit #8440 auch für Node-Repos.
+# Für Chrome nur chromium-headless-shell nehmen: Auf studio stürzen das installierte Google Chrome und der volle Chromium
+# (--headless) bei jedem Schließen ab und lassen Absturzbericht und Programmkopie liegen (gemessen 24.12.2026, 48 von 48).
+BROWSER_NAMEN = frozenset({"chromium", "chromium-headless-shell", "firefox", "webkit"})
+BROWSER_CACHE = "ms-playwright"
+SHELL_NAME = "chromium-headless-shell"
+SHELL_PROGRAMME = ("chrome-headless-shell", "headless_shell")
+BROWSER_FRIST_S = 900
+
+
+def browser_namen(conf: dict, out) -> list:
+    """Namen aus TEST_BROWSER (Leerzeichen trennt), nur aus BROWSER_NAMEN. Ein anderer Wert beendet den Lauf mit rc 2."""
+    namen = conf.get("TEST_BROWSER", "").split()
+    fremd = [n for n in namen if n not in BROWSER_NAMEN]
+    if fremd:
+        log(out, f"TEST_BROWSER: ungültige Angabe {fremd[0]!r} (nur {', '.join(sorted(BROWSER_NAMEN))})")
+        raise SystemExit(2)
+    return sorted(set(namen))
+
+
+def playwright_python(venv_env: dict) -> list:
+    return [str(Path(venv_env["VIRTUAL_ENV"]) / "bin" / "python"), "-m", "playwright"]
+
+
+def playwright_node(workdir: Path, out) -> list:
+    """Playwright aus dem Paket-Cache, nicht aus dem Arbeitsbereich: Playwright merkt sich je Fassung, woher es installiert
+    wurde, und räumt Browser weg, deren Herkunft fehlt. Arbeitsbereiche verschwinden nach drei Tagen, der Cache bleibt."""
+    key = (workdir / "node_modules" / ".studio-ci-key").read_text().strip()
+    cli = CACHE / "node" / key / "node_modules" / "playwright" / "cli.js"
+    if not cli.is_file():
+        log(out, "TEST_BROWSER: playwright steht nicht in package.json")
+        raise SystemExit(2)
+    return ["node", str(cli)]
+
+
+def shell_programm(playwright: list, env: dict, out) -> str:
+    """Pfad der headless-shell zur installierten Fassung. Den Ordner nennt Playwright selbst (`install --dry-run`)."""
+    try:
+        r = subprocess.run([*playwright, "install", "--dry-run", SHELL_NAME], env=env, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, timeout=60)
+        rc, aus = r.returncode, r.stdout
+    except subprocess.TimeoutExpired:
+        rc, aus = "frist", ""
+    # Eine Ausgabe trotz Fehler zählt nicht, sie kann unvollständig sein. Nur eine ausführbare Datei ist ein Programm.
+    orte = [z.split(":", 1)[1].strip() for z in aus.splitlines() if z.strip().startswith("Install location:")] if rc == 0 else []
+    for o in orte:
+        for name in SHELL_PROGRAMME:
+            for treffer in sorted(Path(o).glob(f"*/{name}")):
+                if treffer.is_file() and os.access(treffer, os.X_OK):
+                    return str(treffer)
+    log(out, f"Programm von {SHELL_NAME} nicht gefunden (rc={rc})")
+    raise SystemExit(1)
+
+
+def prepare_browser(playwright: list, pfade: str, namen, out) -> dict:
+    """`playwright install <namen>` mit dem Playwright des Repos in den Cache des Benutzers; lädt nur, was fehlt.
+    Gibt PLAYWRIGHT_BROWSERS_PATH für den Lauf zurück, mit der headless-shell auch CHROME_BIN. Scheitert die
+    Installation, endet der Lauf mit rc 1."""
+    pfad = CACHE / BROWSER_CACHE
+    pfad.mkdir(parents=True, exist_ok=True, mode=0o700)
+    env = {"HOME": str(HOME), "LANG": "en_US.UTF-8", "PATH": pfade, "PLAYWRIGHT_BROWSERS_PATH": str(pfad)}
+    t0 = time.time()
+    with Lock(CACHE / f"{BROWSER_CACHE}.lock"):
+        # Eigene Prozessgruppe: Playwright startet einen Node-Treiber, der nach der Frist sonst verwaist weiterlädt
+        # (Cloud-worker2 H1 zu PR #51). Nach der Frist geht die ganze Gruppe, erst TERM, dann KILL.
+        p = subprocess.Popen([*playwright, "install", *namen], env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, start_new_session=True)
+        try:
+            aus, _ = p.communicate(timeout=BROWSER_FRIST_S)
+            rc, rest = p.returncode, (aus or "").strip().splitlines()[-3:]
+        except subprocess.TimeoutExpired:
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(p.pid, sig)
+                    p.wait(timeout=5)
+                    break
+                except ProcessLookupError:
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            rc, rest = "frist", []
+    if rc != 0:
+        log(out, f"Browser für Playwright nicht installiert (rc={rc}): {' '.join(namen)}")
+        for zeile in rest:
+            log(out, f"  {zeile[:200]}")
+        raise SystemExit(1)
+    log(out, f"Browser für Playwright bereit ({' '.join(namen)}) in {time.time() - t0:.0f} s")
+    lauf = {"PLAYWRIGHT_BROWSERS_PATH": str(pfad)}
+    if SHELL_NAME in namen:
+        lauf["CHROME_BIN"] = shell_programm(playwright, env, out)
+    return lauf
+
+
+def local_file_deps(workdir: Path, out) -> list:
+    """Relative Ziele aller "file:"-Abhängigkeiten aus package.json, nur innerhalb des Arbeitsbereichs."""
+    try:
+        pkg = json.loads((workdir / "package.json").read_text())
+    except (OSError, ValueError):
+        return []
+    found = set()
+    for sect in ("dependencies", "devDependencies", "optionalDependencies", "overrides"):
+        for v in (pkg.get(sect) or {}).values():
+            if isinstance(v, str) and v.startswith("file:"):
+                rel = v[5:][2:] if v[5:].startswith("./") else v[5:]
+                target = (workdir / rel).resolve()
+                if not REL_RE.match(rel) or not str(target).startswith(str(workdir.resolve()) + "/") or not target.exists():
+                    log(out, f"file:-Abhängigkeit außerhalb des Arbeitsbereichs oder fehlend, übergangen: {v}")
+                    continue
+                found.add(rel)
+    return sorted(found)
+
+
+def tree_hash(path: Path) -> str:
+    h = hashlib.sha256()
+    if path.is_file():
+        h.update(path.read_bytes())
+    else:
+        for f in sorted(p for p in path.rglob("*") if p.is_file() and "node_modules" not in p.parts):
+            h.update(str(f.relative_to(path)).encode() + b"\0" + f.read_bytes())
+    return h.hexdigest()
+
+
+def remove_path(p: Path):
+    """Entfernt Datei, Symlink oder Ordner. rmtree allein scheitert still an Symlinks und gesperrten
+    Ordnern; der Rest blockiert danach den APFS-Klon mit „File exists“ (#3999)."""
+    if p.is_symlink() or p.is_file():
+        p.unlink()
+    elif p.is_dir():
+        for d, _dirs, _files in os.walk(p, followlinks=False):  # Schreibrecht zurück, falls ein Test es nahm
+            try:
+                os.chmod(d, 0o700)
+            except OSError:
+                pass
+        shutil.rmtree(p)
+    if p.exists() or p.is_symlink():
+        die(f"{p.name} im Arbeitsbereich lässt sich nicht entfernen")
+
+
+def prepare_node(workdir: Path, out):
+    lock = "package-lock.json" if (workdir / "package-lock.json").is_file() else None
+    if not lock:
+        die("package-lock.json fehlt (npm ci braucht sie)")
+    local = local_file_deps(workdir, out)
+    h = hashlib.sha256(sha_files(workdir, ["package.json", lock]).encode())
+    for rel in local:
+        h.update(b"\0" + rel.encode() + b"\0" + tree_hash(workdir / rel).encode())
+    key = h.hexdigest()[:16]
+    cached = CACHE / "node" / key
+    with Lock(CACHE / "node" / f"{key}.lock"):
+        if not (cached / ".fertig").exists():
+            t0 = time.time()
+            log(out, f"neue node_modules {key} (einmalig je Lockdatei)")
+            shutil.rmtree(cached, ignore_errors=True)
+            cached.mkdir(parents=True)
+            for f in ("package.json", lock):  # nie .npmrc: kann Zugangsdaten tragen
+                shutil.copy2(workdir / f, cached / f)
+            for rel in local:  # lokale file:-Abhängigkeiten (z. B. vendor/*.tgz), relativ wie im Repo
+                src, dst = workdir / rel, cached / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if src.is_dir():
+                    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("node_modules", ".git"))
+                else:
+                    shutil.copy2(src, dst)
+            rc = subprocess.run(["npm", "ci", "--no-audit", "--no-fund", "--loglevel=error"], cwd=cached,
+                                env={**os.environ, "PATH": BREW_PATH}, stdout=out, stderr=out).returncode
+            if rc != 0:
+                shutil.rmtree(cached, ignore_errors=True)
+                log(out, f"npm ci fehlgeschlagen (rc={rc})")
+                raise SystemExit(rc)
+            (cached / ".fertig").write_text(str(int(time.time())))
+            log(out, f"node_modules fertig in {time.time() - t0:.0f} s")
+        _cache_nehmen(cached)
+    marker = workdir / "node_modules" / ".studio-ci-key"
+    if not (marker.is_file() and marker.read_text() == key):
+        remove_path(workdir / "node_modules")
+        if (cached / "node_modules").is_dir():
+            # APFS-Klon: sofort, belegt keinen Platz, Änderungen im Arbeitsbereich bleiben dort.
+            subprocess.run(["/bin/cp", "-cR", str(cached / "node_modules"), str(workdir / "node_modules")],
+                           check=True)
+        else:  # ohne Abhängigkeiten legt npm ci keinen Ordner an
+            (workdir / "node_modules").mkdir()
+        marker.write_text(key)
+    return {"PATH": f"{workdir}/node_modules/.bin:" + BREW_PATH}
+
+
+def build_git_index(root: Path, out):
+    """Git-Index ohne Verlauf aus .studio-test/tracked, damit `git ls-files` die versionierten Dateien
+    liefert. git log, diff und blame haben hier nichts; das echte .git geht nie mit."""
+    lst = root / ".studio-test" / "tracked"
+    if not lst.is_file() or lst.stat().st_size == 0:
+        return
+    git = first_existing(["/usr/bin/git", "/opt/homebrew/bin/git"])
+    if not git:
+        return
+    rootr = root.resolve()
+    keep = []
+    for raw in lst.read_bytes().split(b"\0"):
+        rel = raw.decode("utf-8", "surrogateescape")
+        if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+            continue
+        if (rootr / rel).is_file() or (rootr / rel).is_symlink():
+            keep.append(raw)
+    # Keine Konfiguration von außen: System, ~/.gitconfig und ~/.config/git (für agentos-ci beschreibbar).
+    env = {"HOME": str(HOME), "PATH": BREW_PATH, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+           "XDG_CONFIG_HOME": str(CI / "tmp" / "kein-xdg"), "GIT_TERMINAL_PROMPT": "0"}
+    gd = root / ".git"
+    # Je Lauf frisch: Ein Test des vorigen Laufs könnte in .git/config fsmonitor, Filter oder Hooks gesetzt
+    # haben, die der nächste git add sonst ausführt (Hinweis Cloud-Operator).
+    if gd.is_symlink() or gd.is_file():
+        gd.unlink(missing_ok=True)
+    elif gd.is_dir():
+        for d, dirs, _files in os.walk(gd, followlinks=False):  # Schreibrecht zurück, falls ein Test es nahm
+            try:
+                os.chmod(d, 0o700)
+            except OSError:
+                pass
+    shutil.rmtree(gd, ignore_errors=True)
+    if gd.exists() or gd.is_symlink():
+        # Teilweise stehen geblieben (z. B. ein Test hat .git auf 0555 gesetzt): git init würde die alte
+        # config samt Filtern übernehmen. Dann lieber ohne Index (Hinweis Cloud-Operator).
+        log(out, ".git ließ sich nicht vollständig entfernen, Git-Index ausgelassen")
+        return
+    subprocess.run([git, "init", "-q", str(root)], env=env, check=False)
+    pf = gd / "studio-ci-pathspec"
+    pf.write_bytes(b"\0".join(keep))
+    t0 = time.time()
+    rc = subprocess.run([git, "-C", str(root), "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                         "-c", "core.untrackedCache=false", "add", "-f",
+                         "--pathspec-from-file", str(pf), "--pathspec-file-nul"],
+                        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE).returncode
+    if rc != 0:
+        log(out, f"Git-Index für ls-files nicht gebaut (rc={rc}), Tests mit git können scheitern")
+    else:
+        # Ein einzelner Commit ohne Eltern, damit `git rev-parse HEAD` antwortet. Sein Hash ist nicht der des
+        # Repos; Tests, die Verlauf oder den echten Hash brauchen, gehören nach arkserver.
+        cenv = {**env, "GIT_AUTHOR_NAME": "studio-ci", "GIT_AUTHOR_EMAIL": "studio-ci@localhost",
+                "GIT_COMMITTER_NAME": "studio-ci", "GIT_COMMITTER_EMAIL": "studio-ci@localhost",
+                "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z"}
+        rc = subprocess.run([git, "-C", str(root), "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
+                             "commit", "-q", "--no-verify", "--allow-empty", "-m", "studio-ci: Stand ohne Verlauf"],
+                            env=cenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        log(out, f"Git-Index mit {len(keep)} Dateien in {time.time() - t0:.1f} s (ohne Verlauf"
+            + (", HEAD ist ein Ersatz-Commit)" if rc == 0 else ", ohne HEAD)"))
+
+
+def raise_nofile(out):
+    """macOS gibt Prozessen 256 offene Dateien; größere Suiten brechen dann mit Errno 24 ab."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    for want in (65536, 24576, 10240, 4096):
+        if want <= soft:
+            return
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want if hard == resource.RLIM_INFINITY else min(want, hard), hard))
+            return
+        except (ValueError, OSError):
+            continue
+    log(out, f"offene Dateien bleiben bei {soft}")
+
+
+# --------------------------------------------------------------------------- Speicher (#4720)
+
+def speicher_grenze_gb() -> float:
+    """Grenze aus STUDIO_CI_SPEICHER_GB (Umgebung des Zwangsbefehls), Vorgabe 8, zwischen 0,05 und 16."""
+    roh = os.environ.get("STUDIO_CI_SPEICHER_GB", "").strip()
+    try:
+        wert = float(roh) if roh else SPEICHER_GB_VORGABE
+    except ValueError:
+        wert = SPEICHER_GB_VORGABE
+    if wert != wert:  # NaN
+        wert = SPEICHER_GB_VORGABE
+    return min(max(wert, MIN_SPEICHER_GB), MAX_SPEICHER_GB)
+
+
+def ps_tabelle():
+    """(pid, ppid, pgid, rss in KB) aller Prozesse. Wirft, wenn ps nicht antwortet."""
+    txt = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,pgid=,rss="], capture_output=True, text=True,
+                         timeout=10, check=True).stdout
+    zeilen = []
+    for z in txt.splitlines():
+        t = z.split()
+        if len(t) == 4 and all(x.isdigit() for x in t):
+            zeilen.append(tuple(int(x) for x in t))
+    return zeilen
+
+
+def _lebt(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:  # PID schon an einen fremden Prozess vergeben
+        return False
+
+
+class SpeicherWaechter:
+    """Beendet einen Lauf, wenn seine Prozesse zusammen mehr als die Grenze belegen (#4720).
+
+    Zum Lauf gehört jeder Prozess in der Prozessgruppe eines Startprozesses (start_new_session, also
+    pgid == pid) und jeder, der per ppid davon abstammt, auch mit eigener Sitzung (setsid). Dazu jede
+    Prozessgruppe, die der Wächter je bei einem Prozess des Laufs gesehen hat: Ein Doppel-Fork (setsid,
+    fork, Elternteil endet) haengt den Enkel an launchd, seine Gruppe bleibt aber die alte (#4720,
+    Cloud-Security). Endet der Elternteil schon vor der ersten Messung (unter 2 s), bleibt er unsichtbar;
+    das ist eine Grenze von macOS ohne cgroups. macOS setzt weder RLIMIT_AS noch RLIMIT_RSS durch, darum
+    misst der Wächter selbst."""
+
+    def __init__(self, wurzeln, grenze_gb: float, out, intervall: float = None, ps=ps_tabelle):
+        self.wurzeln = {int(p) for p in wurzeln}
+        self.grenze_gb = grenze_gb
+        self.grenze_kb = int(grenze_gb * 1024 * 1024)
+        self.out = out
+        self.intervall = SPEICHER_INTERVALL if intervall is None else intervall
+        self._ps = ps
+        self._halt = threading.Event()
+        self._faden = threading.Thread(target=self._laufen, daemon=True)
+        self.ausgeloest = False
+        self.hoechst_kb = 0
+        self._ps_gemeldet = False
+        self.gesehene_gruppen: set = set()
+
+    def start(self):
+        self._faden.start()
+        return self
+
+    def stop(self):
+        self._halt.set()
+        self._faden.join(timeout=15)
+        log(self.out, f"Speicher höchstens {self.hoechst_kb / 1048576:.1f} GB (Grenze {self.grenze_gb:g} GB)")
+
+    def messen(self, tabelle):
+        """(Prozesse des Laufs, RSS-Summe in KB) aus einer ps-Tabelle."""
+        kinder = {}
+        for pid, ppid, _pgid, _rss in tabelle:
+            kinder.setdefault(ppid, []).append(pid)
+        gruppen = self.wurzeln | self.gesehene_gruppen
+        lauf = {pid for pid, _ppid, pgid, _rss in tabelle if pgid in gruppen or pid in self.wurzeln}
+        offen = list(lauf)
+        while offen:
+            for kind in kinder.get(offen.pop(), ()):
+                if kind not in lauf:
+                    lauf.add(kind)
+                    offen.append(kind)
+        lauf.discard(os.getpid())
+        eigene_gruppe = os.getpgid(0)
+        self.gesehene_gruppen |= {pgid for pid, _ppid, pgid, _rss in tabelle
+                                  if pid in lauf and pgid > 1 and pgid != eigene_gruppe}
+        return lauf, sum(rss for pid, _ppid, _pgid, rss in tabelle if pid in lauf)
+
+    def _laufen(self):
+        while not self._halt.wait(self.intervall):
+            try:
+                tabelle = self._ps()
+            except (OSError, subprocess.SubprocessError, ValueError) as e:
+                if not self._ps_gemeldet:  # sichtbar machen, nicht verschlucken
+                    log(self.out, f"Speicherwächter: ps nicht lesbar ({e}), Grenze in diesem Takt ungeprüft")
+                    self._ps_gemeldet = True
+                continue
+            lauf, kb = self.messen(tabelle)
+            self.hoechst_kb = max(self.hoechst_kb, kb)
+            if kb > self.grenze_kb:
+                self.ausgeloest = True
+                log(self.out, f"Speichergrenze {self.grenze_gb:g} GB überschritten "
+                              f"(gemessen {kb / 1048576:.1f} GB), abgebrochen")
+                self._beenden(lauf)
+                return
+
+    def _beenden(self, lauf):
+        gruppen = set(self.wurzeln | self.gesehene_gruppen)
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            if sig == signal.SIGKILL:
+                # PIDs koennen in den 5 s neu vergeben sein, auch an einen Nachbarlauf unter derselben
+                # UID: nur noch, was eine frische Messung zum Lauf zaehlt (#4720, Cloud-Security).
+                try:
+                    tabelle = self._ps()
+                except (OSError, subprocess.SubprocessError, ValueError) as e:
+                    log(self.out, f"Speicherwächter: ps vor KILL nicht lesbar ({e}), nur die Gruppen")
+                    tabelle = None
+                if tabelle is not None:
+                    aktuell, _kb = self.messen(tabelle)
+                    lauf = set(lauf) & aktuell
+                    gruppen &= {pgid for pid, _ppid, pgid, _rss in tabelle if pid in aktuell}
+                else:
+                    lauf = set()
+            for gruppe in gruppen:
+                try:
+                    os.killpg(gruppe, sig)
+                except (ProcessLookupError, PermissionError):  # Gruppe schon leer
+                    pass
+            for pid in lauf:  # Nachkommen mit eigener Sitzung
+                try:
+                    os.kill(pid, sig)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            if sig == signal.SIGTERM:
+                ende = time.time() + TERM_WARTEN_S
+                while time.time() < ende and any(_lebt(p) for p in lauf):
+                    time.sleep(0.2)
+
+
+# --------------------------------------------------------------------------- Abbruch (#6795)
+
+class Abbruch(SystemExit):
+    """Ein Signal an studio-ci oder der Abriss der Verbindung beendet den Lauf. Als SystemExit laeuft er durch alle
+    finally-Zweige: Teile beenden, Platz, Arbeitsbereich, tmp und Meta freigeben."""
+
+
+_ABBRUCH = {"geworfen": False, "grund": "", "aufschub": 0, "vorgemerkt": False}
+_ABRISS = threading.Event()
+
+
+def _abbruch_signal(signum, _frame):
+    if _ABBRUCH["geworfen"]:                    # schon im Abbruch: das Aufraeumen nicht unterbrechen
+        return
+    _ABBRUCH["grund"] = _ABBRUCH["grund"] or signal.Signals(signum).name
+    if _ABBRUCH["aufschub"]:                    # mitten im Start eines Kindes: erst nach der Uebergabe werfen
+        _ABBRUCH["vorgemerkt"] = True
+        return
+    _ABBRUCH["geworfen"] = True
+    raise Abbruch(RC_ABBRUCH)
+
+
+@contextlib.contextmanager
+def abbruch_aufgeschoben():
+    """Ein Abbruch, der waehrend des Blocks kommt (Start eines Kindes und seine Uebergabe an die Liste), wird erst am
+    Ende geworfen, damit kein gestartetes Kind ausserhalb der Liste bleibt (Cloud-worker2 M1 zu #6795). Wirft der
+    Block selbst, laeuft dessen Ausnahme weiter; die finally-Zweige raeumen dann ebenso auf."""
+    _ABBRUCH["aufschub"] += 1
+    try:
+        yield
+    finally:
+        _ABBRUCH["aufschub"] -= 1
+    if not _ABBRUCH["aufschub"] and _ABBRUCH["vorgemerkt"] and not _ABBRUCH["geworfen"]:
+        _ABBRUCH["vorgemerkt"] = False
+        _ABBRUCH["geworfen"] = True
+        raise Abbruch(RC_ABBRUCH)
+
+
+def abbruch_vorbereiten():
+    """SIGTERM, SIGHUP und SIGINT beenden einen Lauf ueber Abbruch (nur im Hauptfaden, vor execute)."""
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, _abbruch_signal)
+
+
+def client_weg(out=None):
+    """Der Client eines Laufs ohne --detach ist weg. stdout und stderr gehen ab jetzt nach /dev/null (das Lauf-Log
+    schreibt weiter), dann beendet ein SIGTERM den Lauf ueber Abbruch. Mehrfacher Aufruf schadet nicht."""
+    if _ABRISS.is_set():
+        return
+    _ABRISS.set()
+    _ABBRUCH["grund"] = _ABBRUCH["grund"] or "client_weg"
+    leer = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(leer, 1)
+        os.dup2(leer, 2)
+    finally:
+        os.close(leer)
+    if out is not None:
+        log(out, "Verbindung zum Client weg, Lauf wird beendet (#6795)")
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+class AbrissWaechter:
+    """Bemerkt binnen ABRISS_INTERVALL, dass der Client weg ist: poll() auf stdout meldet POLLHUP, POLLERR oder
+    POLLNVAL, oder der Elternprozess ist 1 geworden (war er es schon vorher, zaehlt nur poll). Dann `beim_abriss`."""
+
+    def __init__(self, beim_abriss, fd: int = 1, intervall: float = ABRISS_INTERVALL):
+        self.fd = fd
+        self.intervall = intervall
+        self.beim_abriss = beim_abriss
+        self.ppid0 = os.getppid()
+        self._poll = select.poll()
+        self._poll.register(fd, ABRISS_EREIGNISSE)
+        self._halt = threading.Event()
+        self._faden = threading.Thread(target=self._laufen, daemon=True)
+        self.abgerissen = False
+
+    def pruefen(self) -> bool:
+        if self.ppid0 != 1 and os.getppid() == 1:
+            return True
+        return any(ev & ABRISS_EREIGNISSE for _fd, ev in self._poll.poll(0))
+
+    def start(self):
+        self._faden.start()
+        return self
+
+    def stop(self):
+        self._halt.set()
+
+    def _laufen(self):
+        while not self._halt.wait(self.intervall):
+            if self.pruefen():
+                self.abgerissen = True
+                self.beim_abriss()
+                return
+
+
+def _halten_marke(run_id: str) -> Path:
+    return RUNS / f"{run_id}.halten"
+
+
+def nachgefragt(run_id: str) -> None:
+    """Jemand fragt nach dem Lauf (status, log): seine Frist beginnt neu. Ohne Marke (Lauf ohne `halten`, schon zu Ende) nichts."""
+    try:
+        os.utime(_halten_marke(run_id))
+    except FileNotFoundError:
+        pass
+
+
+def nicht_mehr_gefragt(out) -> None:
+    """Niemand fragt mehr nach einem Lauf mit `halten`: beenden wie beim Abriss, das Lauf-Log bleibt lesbar."""
+    _ABBRUCH["grund"] = _ABBRUCH["grund"] or "keine Nachfrage"
+    log(out, "niemand fragt mehr nach diesem Lauf, er wird beendet (#6989)")
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+class NachfrageWaechter:
+    """Ruft `beim_ende` einmal, wenn die Marke laenger als `frist` s nicht beruehrt wurde; vor der ersten Nachfrage gilt `anfang`.
+    Eine verschwundene Marke zaehlt wie eine abgelaufene."""
+
+    def __init__(self, marke: Path, frist: float, beim_ende):
+        self.marke, self.frist, self.anfang, self.beim_ende = marke, frist, min(HALTEN_ANFANG_S, frist), beim_ende
+        marke.write_text("")
+        self._beginn = marke.stat().st_mtime_ns
+        self._halt = threading.Event()
+        self._faden = threading.Thread(target=self._laufen, daemon=True)
+
+    def abgelaufen(self) -> bool:
+        try:
+            st = self.marke.stat()
+        except FileNotFoundError:
+            return True
+        return time.time() - st.st_mtime > (self.anfang if st.st_mtime_ns == self._beginn else self.frist)
+
+    def start(self):
+        self._faden.start()
+        return self
+
+    def stop(self):
+        self._halt.set()
+        self.marke.unlink(missing_ok=True)
+
+    def _laufen(self):
+        while not self._halt.wait(HALTEN_INTERVALL):
+            if self.abgelaufen():
+                self.beim_ende()
+                return
+
+
+def _kind_beendet(pid: int) -> bool:
+    """Ist das eigene Kind beendet? Holt es nicht ab (WNOWAIT): Bis zum Abholen bleibt seine PID und damit seine
+    Prozessgruppe reserviert. Ohne os.waitid (Python von Apple unter /usr/bin, 3.9) fragt es ps nach dem Zustand:
+    nicht mehr da oder Zombie heisst beendet."""
+    if hasattr(os, "waitid"):
+        try:
+            return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+        except ChildProcessError:
+            return True
+    try:
+        zustand = subprocess.run(["/bin/ps", "-o", "stat=", "-p", str(int(pid))], capture_output=True, text=True,
+                                 timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return False                                # unbekannt: weiter warten, KILL folgt ohnehin
+    return not zustand or zustand.startswith("Z")
+
+
+def lauf_belegen(tabelle, wurzeln: set) -> tuple:
+    """(Prozesse, Gruppen) eines Laufs aus einer ps-Tabelle, nur ueber noch nicht abgeholte eigene Kinder belegt
+    (Cloud-worker2 M2 zu #6795): Wurzel ist nur, wer in der Tabelle steht und uns als Elternprozess hat; ihre PID ist
+    bis zum Abholen reserviert, also auch ihre Gruppe (start_new_session: pgid == pid). Dazu jeder Prozess dieser
+    Gruppen und jeder Nachkomme per ppid. Abgeholte Wurzeln und frueher gesehene fremde Gruppen zaehlen nicht: Ihre
+    Nummern koennen neu vergeben sein. Grenze: Ein Enkel mit eigener Sitzung, dessen Eltern schon fort sind, haengt an
+    launchd und ist so nicht mehr belegbar."""
+    ich = os.getpid()
+    eltern = {pid: ppid for pid, ppid, _pgid, _rss in tabelle}
+    belegt = {w for w in wurzeln if eltern.get(w) == ich}
+    kinder = {}
+    for pid, ppid, _pgid, _rss in tabelle:
+        kinder.setdefault(ppid, []).append(pid)
+    lauf = set(belegt) | {pid for pid, _ppid, pgid, _rss in tabelle if pgid in belegt}
+    offen = list(lauf)
+    while offen:
+        for kind in kinder.get(offen.pop(), ()):
+            if kind not in lauf:
+                lauf.add(kind)
+                offen.append(kind)
+    lauf -= {ich, 0, 1}
+    return lauf, set(belegt)
+
+
+def reste_beenden(procs, out, grund: str, ps=None, *, sofort=False, gemeinsam=False) -> None:
+    """Beendet alles, was zum Lauf gehoert und noch laeuft: Gruppen und Nachkommen der noch nicht abgeholten Kinder,
+    vor jedem Signal neu belegt (TERM, bis TERM_WARTEN_S warten, KILL), danach werden die Kinder abgeholt.
+    An der harten Kurzfrist entfällt TERM. Die inneren Teile eines Kurzlaufes haben keine eigene Gruppe:
+    bei einem Startfehler nur sie und ihre Nachkommen beenden, nie den gemeinsamen Gruppenführer."""
+    ps = ps or ps_tabelle
+    wurzeln = {p.pid for p in procs if p.returncode is None}
+    if not wurzeln:  # Schon der erste Start kann scheitern, dann gibt es nichts zuzuordnen.
+        return
+    gemeldet = False
+    signale = (signal.SIGKILL,) if sofort else (signal.SIGTERM, signal.SIGKILL)
+    for sig in signale:
+        try:
+            lauf, gruppen = lauf_belegen(ps(), wurzeln)
+        except (OSError, subprocess.SubprocessError, ValueError) as e:
+            log(out, f"Aufraeumen: ps nicht lesbar ({e}), nur eigene Teile prüfbar")
+            lauf = gruppen = {w for w in wurzeln if not _kind_beendet(w)}
+        if gemeinsam:
+            gruppen = set()
+        if not (lauf or gruppen):
+            break
+        if not gemeldet:
+            log(out, f"{grund}: {len(lauf | gruppen)} Prozesse des Laufs werden beendet")
+            gemeldet = True
+        for gruppe in gruppen:
+            try:
+                os.killpg(gruppe, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        for pid in lauf - gruppen:
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        if sig == signal.SIGTERM:
+            ende = time.time() + TERM_WARTEN_S
+            while time.time() < ende and not (all(_kind_beendet(w) for w in wurzeln)
+                                              and not any(_lebt(x) for x in lauf - wurzeln)):
+                time.sleep(0.2)
+    for p in procs:
+        try:
+            p.wait(timeout=TERM_WARTEN_S)
+        except subprocess.TimeoutExpired:
+            log(out, f"Prozess {p.pid} endet nicht")
+
+
+# --------------------------------------------------------------------------- Slots
+
+def rolle() -> str:
+    """`takt` fuer den Benutzer der Takt-Suite (STUDIO_CI_ROLLE aus dem Zwangsbefehl), sonst `entwicklung`."""
+    return "takt" if os.environ.get("STUDIO_CI_ROLLE", "") == "takt" else "entwicklung"
+
+
+def vorrang_nehmen(out):
+    """Takt-Suite: geteilte Sperre auf VORRANG_DATEI halten (Rueckgabe: offene Datei oder None). Gelingt das nicht,
+    laeuft die Suite trotzdem, nur ohne Vorrang, und sagt es im Protokoll."""
+    try:
+        # Ohne O_CREAT: Die Datei legt die Einrichtung an (README), Besitzer agentos-release, 0644.
+        fh = os.fdopen(os.open(VORRANG_DATEI, os.O_WRONLY | os.O_APPEND), "a")
+        # Ein Entwicklungslauf, der gerade prueft (suite_laeuft), haelt die Sperre fuer Mikrosekunden exklusiv. Daran darf der
+        # Takt nicht fuer den ganzen Lauf seinen Vorrang verlieren (16.12.2026).
+        ende = time.monotonic() + VORRANG_WARTEN_S
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                return fh
+            except BlockingIOError:
+                if time.monotonic() >= ende:
+                    fh.close()
+                    raise
+                time.sleep(0.02)
+    except (OSError, BlockingIOError) as e:
+        log(out, f"Vorrang der Takt-Suite nicht gesetzt ({type(e).__name__}: {VORRANG_DATEI}), Lauf geht weiter")
+        return None
+
+
+VORLAUF_S = 35 * 60
+VERSUCH = re.compile(r"[1-9][0-9]{0,18}-[1-9][0-9]{0,18}")
+
+
+def vormerk_befehl(argv):
+    """Je eine Marke pro GitHub-Lauf und Versuch. Die Rolle kommt aus dem Zwangsbefehl."""
+    return (len(argv) == 3 and argv[0] in ("vormerken", "freigeben")
+            and all(re.fullmatch(r"[1-9][0-9]{0,18}", x) for x in argv[1:]))
+
+
+def marken(ordner):
+    """Nur reguläre Dateien im vom Betrieb eingerichteten Ordner auswerten."""
+    grenze = time.time() - VORLAUF_S
+    with os.scandir(ordner) as eintraege:
+        for eintrag in eintraege:
+            if not VERSUCH.fullmatch(eintrag.name):
+                continue
+            try:
+                info = eintrag.stat(follow_symlinks=False)
+            except FileNotFoundError:  # zwischen Auflisten und Lesen freigegeben
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not info.st_size:
+                yield eintrag.name, info.st_mtime > grenze
+
+
+def vormerkung(argv):
+    """Schreiber unter agentos-release. Nur die Takt-Rolle darf die eigene Marke lösen."""
+    vorlauf = os.environ.get("STUDIO_CI_ROLLE") == "vorlauf"
+    if not vormerk_befehl(argv) or not (rolle() == "takt" or (vorlauf and argv[0] == "vormerken")):
+        die("Vorlauf nicht erlaubt")
+    name = "-".join(argv[1:])
+    try:
+        ordner = os.open(VORRANG_DATEI.parent / "vorlauf", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            # Ablaufbereinigung und Erneuerung dürfen einander nicht überholen.
+            fcntl.flock(ordner, fcntl.LOCK_EX)
+            if argv[0] == "freigeben":
+                try:
+                    os.unlink(name, dir_fd=ordner)
+                except FileNotFoundError:
+                    return 0  # bereits freigegeben oder abgelaufen
+            else:
+                for alt, aktiv in list(marken(ordner)):
+                    if not aktiv:
+                        os.unlink(alt, dir_fd=ordner)
+                fd = os.open(name, os.O_CREAT | os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW, 0o644, dir_fd=ordner)
+                try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size:
+                        die("Ungültige Vormerkung")
+                    os.utime(fd)
+                finally:
+                    os.close(fd)
+        finally:
+            os.close(ordner)
+    except OSError:
+        die("Vormerkung nicht möglich")
+    return 0
+
+
+def takt_laeuft() -> bool:
+    """Neue normale Läufe weichen schon während der Vorbereitung. Bestehende erst bei laufender Suite."""
+    if suite_laeuft():
+        return True
+    try:
+        return any(aktiv for _, aktiv in marken(VORRANG_DATEI.parent / "vorlauf"))
+    except FileNotFoundError:  # vor der Einrichtung des Vorlaufs bleibt nur die Suite-Sperre
+        return False
+    except OSError:
+        die("Takt-Vormerkung nicht lesbar", RC_VORRANG)
+
+
+def suite_laeuft() -> bool:
+    """Entwicklungslauf: haelt gerade eine Takt-Suite die geteilte Sperre? Eine fehlende Datei heisst nein.
+
+    Geprueft wird mit einer exklusiven Sperre, deshalb nacheinander: Zwei Laeufe, die im selben Augenblick pruefen, hielten
+    sich sonst gegenseitig fuer den Takt. Am 16.12.2026 verdraengte das einen Lauf, obwohl keine Suite rechnete."""
+    SLOTS.mkdir(parents=True, exist_ok=True)
+    with os.fdopen(os.open(SLOTS / "vorrang-pruefung.lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600), "w") as reihe:
+        fcntl.flock(reihe, fcntl.LOCK_EX)
+        return _suite_haelt()
+
+
+def _suite_haelt() -> bool:
+    try:
+        fh = open(VORRANG_DATEI, "r")
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        fh.close()
+
+
+def take_slot(out, wait_max, takt_beachten=False, kurz=False):
+    """Freien Platz nehmen. Mit takt_beachten (Entwicklungslauf) endet das Warten mit rc 75, sobald eine Takt-Suite
+    laeuft, auch wenn sie erst waehrend des Wartens beginnt (#6518)."""
+    plaetze = ("kurz",) if kurz else range(1, MAX_SLOTS + 1)
+    belegt = "Kurzplatz belegt" if kurz else f"alle {MAX_SLOTS} Plätze belegt"
+    t0 = time.monotonic()
+    announced = False
+    while True:
+        if takt_beachten and takt_laeuft():
+            log(out, TAKT_GRUND)
+            sys.exit(RC_VORRANG)
+        for i in plaetze:
+            fh = os.fdopen(os.open(SLOTS / f"{i}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600), "r+")
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if takt_beachten and takt_laeuft():   # Suite kam zwischen Pruefung und Platz
+                    fh.close()
+                    log(out, TAKT_GRUND)
+                    sys.exit(RC_VORRANG)
+                return fh, i, time.monotonic() - t0
+            except BlockingIOError:
+                fh.close()
+        if time.monotonic() - t0 >= wait_max:
+            log(out, f"{belegt} seit {wait_max} s")
+            sys.exit(75)  # EX_TEMPFAIL: der Client fällt auf arkserver zurück
+        if not announced:
+            log(out, f"{belegt}, warte …")
+            announced = True
+        time.sleep(2)
+
+
+# --------------------------------------------------------------------------- Befehle
+
+def mac_rolle():
+    return os.environ.get("STUDIO_CI_ROLLE") == "mac"
+
+
+def mac_last_ok():
+    try:
+        return 0 <= os.getloadavg()[0] <= 6
+    except OSError:
+        return False
+
+
+def mac_sperre():
+    """Nur die gemeinsame Bausperre. Keinen Ersatz im eigenen Home anlegen."""
+    wrapper = os.environ.get("STUDIO_CI_SCHWER", "")
+    ordner = os.environ.get("AGENTOS_SCHWER_ORDNER", "")
+    if (not os.path.isabs(wrapper) or not os.path.isabs(ordner)
+            or not os.path.isfile(wrapper) or not os.access(wrapper, os.X_OK)
+            or not os.path.isfile(os.path.join(ordner, "schwer.lock"))):
+        return None
+    return wrapper
+
+
+def mac_frei():
+    wrapper = mac_sperre()
+    if not wrapper or not mac_last_ok():
+        return False
+    try:
+        r = subprocess.run([wrapper, "--status"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    # Bei wartendem Vorrang folgt eine weitere Zeile, auch wenn die Sperre gerade frei ist.
+    return r.returncode == 0 and r.stdout.strip() == b"frei"
+
+
+def angebot(args):
+    """Hinweis vor rsync. Verbindlich entscheidet erst die Sperre beim Start."""
+    if args not in (["run"], ["kurz"]):
+        die("angebot run|kurz")
+    kurz = args == ["kurz"]
+    if rolle() == "takt" or (kurz and os.environ.get("STUDIO_CI_KURZ") != "1"):
+        print("aus")
+        return 0
+    if mac_rolle():
+        print("mac-frei" if mac_frei() else "mac-belegt")
+        return 0
+    try:
+        fh, _, _ = take_slot(io.StringIO(), 0, takt_beachten=not kurz, kurz=kurz)
+    except SystemExit as exc:
+        if exc.code != RC_VORRANG:
+            raise
+        print("studio-belegt")
+    else:
+        fh.close()
+        print("studio-frei")
+    return 0
+
+
+def cmd_run(args, from_gate, kurz=False):
+    """run <arbeitsbereich> <unterordner|.> <setup> <timeout> <wartezeit> <detach 0|1> [teile=N] [halten=S] -- <befehl…>"""
+    if mac_rolle() and not mac_frei():
+        die("Mac belegt, kein Lauf", RC_VORRANG)
+    if "--" not in args:
+        die("run: -- fehlt")
+    i = args.index("--")
+    head, command = args[:i], args[i + 1:]
+    teile, halten = 1, 0
+    if len(head) > 6 and head[-1].startswith("halten="):
+        m = HALTEN_RE.match(head.pop())
+        if not m or not HALTEN_VON <= int(m.group(1)) <= HALTEN_BIS:
+            die(f"run: halten={HALTEN_VON}..{HALTEN_BIS}")
+        halten = int(m.group(1))
+    if len(head) == 7:
+        m = TEILE_RE.match(head.pop())
+        if not m:
+            die("run: teile=1..16")
+        teile = int(m.group(1))
+    if len(head) != 6 or not command:
+        die("run: Argumente")
+    ws, sub, setup, timeout, wait_max, detach = head
+    if not NAME_RE.match(ws) or not REL_RE.match(sub) or setup not in ("python", "node", "none"):
+        die("run: ungültige Angabe")
+    if halten and detach != "1":
+        die("run: halten gilt nur mit --detach")
+    if kurz:
+        if rolle() == "takt" or os.environ.get("STUDIO_CI_KURZ") != "1":
+            die("Kurzplatz nicht aktiv, bitte mit --normal starten", RC_VORRANG)
+        teile = min(teile, KURZ_TEILE)
+        timeout = min(int(timeout), KURZ_TIMEOUT)
+        if timeout <= 0:
+            die("kurz: Zeitlimit muss positiv sein")
+    else:
+        timeout = min(int(timeout), MAX_TAKT_TIMEOUT if rolle() == "takt" else MAX_TIMEOUT)
+    wait_max = min(int(wait_max), 1800)
+    if mac_rolle():
+        # Ein Auftrag unter der Bausperre. Die Dateiauswahl bleibt auch bei Aufteilung erhalten.
+        teile = min(teile, KURZ_TEILE)
+        timeout = min(timeout, MAC_TIMEOUT)
+        if timeout <= 0:
+            die("mac: Zeitlimit muss positiv sein")
+        wait_max = 0
+    ensure_dirs()
+    root = WS / ws
+    # Die Sperre gilt für den ganzen Lauf, mit --detach im Kindprozess (geerbt beim fork), bis der Prozess endet.
+    sperre = genutzt(ws) if root.is_dir() and not root.is_symlink() else None  # noqa: F841
+    workdir = (root / sub).resolve()
+    if not str(workdir).startswith(str(root.resolve())) or not workdir.is_dir():
+        die(f"run: Ordner {sub} fehlt im Arbeitsbereich")
+    if not kurz and not mac_rolle() and rolle() != "takt" and takt_laeuft():
+        die(TAKT_GRUND, RC_VORRANG)                     # vor Lauf-ID und Fork: auch --detach bekommt rc 75 (#6518)
+    run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:6]
+    meta = {"id": run_id, "ws": ws, "sub": sub, "cmd": command, "teile": teile, "start": time.time(),
+            "status": "läuft"}
+    if mac_rolle():
+        meta.update(ort="mac", timeout=timeout)
+    if kurz:
+        meta.update(kurz=True, timeout=timeout)
+    (RUNS / f"{run_id}.json").write_text(json.dumps(meta))
+    waechter = None
+    if detach == "1":
+        pid = os.fork()
+        if pid:
+            print(run_id)
+            return 0
+        os.setsid()
+        logf = open(RUNS / f"{run_id}.log", "w", buffering=1)
+        os.dup2(logf.fileno(), 1)
+        os.dup2(logf.fileno(), 2)
+        devnull = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(devnull, 0)
+        out = sys.stdout
+        meta["pid"] = os.getpid()                       # #6989: status erkennt einen Lauf, dessen Prozess weg ist
+        (RUNS / f"{run_id}.json").write_text(json.dumps(meta))
+    else:
+        out = Tee(sys.stdout, open(RUNS / f"{run_id}.log", "w", buffering=1))
+        out.beim_fehler = lambda: client_weg(out)
+        waechter = AbrissWaechter(lambda: client_weg(out)).start()      # #6795, nur ohne --detach
+    abbruch_vorbereiten()
+    if halten:
+        waechter = NachfrageWaechter(_halten_marke(run_id), halten, lambda: nicht_mehr_gefragt(out)).start()
+    try:
+        rc = execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out, teile)
+    finally:
+        if waechter is not None:
+            waechter.stop()
+    if detach == "1":
+        os._exit(rc)
+    return rc
+
+
+class Tee:
+    """Schreibt in stdout und das Lauf-Log. Ein Schreibfehler auf stdout (BrokenPipe: Client weg, #6795) ruft
+    `beim_fehler`; das Log schreibt weiter."""
+
+    def __init__(self, *s):
+        self.s = s
+        self.beim_fehler = None
+
+    def _je(self, wie):
+        for i, x in enumerate(self.s):
+            try:
+                wie(x)
+            except OSError:
+                if i != 0 or self.beim_fehler is None:
+                    raise
+                self.beim_fehler()
+
+    def write(self, d):
+        self._je(lambda x: x.write(d))
+
+    def flush(self):
+        self._je(lambda x: x.flush())
+
+    def fileno(self):
+        return self.s[0].fileno()
+
+
+def dauer_lesen(root: Path, teile: int):
+    """({Datei: Sekunden}, {Datei: Teil}) aus dem letzten grünen Lauf. Fehlt etwas oder passt es nicht: leer."""
+    try:
+        d = json.loads((_dauer_pfad() / f"{root.name}.json").read_text(encoding="utf-8"))
+        dauer = {str(f): float(s) for f, s in d["dauer"].items()}
+        ort = {str(f): int(k) for f, k in d["ort"].items()} if d["teile"] == teile else {}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}, {}
+    if not all(0 <= s < 86400 for s in dauer.values()) or not all(0 <= k < teile for k in ort.values()):
+        return {}, {}
+    return dauer, ort
+
+
+def nach_dauer(files, teile: int, dauer: dict, bisher: dict):
+    """(Teile, erwartete Sekunden je Teil), None ohne brauchbare Messung (#7638).
+    Was schon einen Teil hat, bleibt dort, solange die Teile voraussichtlich gleich lang sind: Manche Tests hängen von
+    ihren Nachbarn ab, und die Messwerte schwanken. Sonst wird neu verteilt, die längsten zuerst, immer in den Teil mit
+    der kleinsten Summe. Dateien ohne Messwert zählen mit dem Mittel. Je Teil bleibt die sortierte Reihenfolge."""
+    bekannt = [dauer[f] for f in files if f in dauer]
+    if not any(bekannt):
+        return None
+    mittel = sum(bekannt) / len(bekannt)
+
+    def legen(fest):
+        ort, summe = dict(fest), [0.0] * teile
+        for f, k in fest.items():
+            summe[k] += dauer.get(f, mittel)
+        for f in sorted((f for f in files if f not in fest), key=lambda f: (f not in dauer, -dauer.get(f, mittel), f)):
+            ort[f] = summe.index(min(summe))
+            summe[ort[f]] += dauer.get(f, mittel)
+        return ort, summe
+    ort, summe = legen({f: bisher[f] for f in files if f in bisher})
+    if max(summe) > DAUER_SPANNE * min(summe):
+        ort, summe = legen({})
+    return [[f for f in files if ort[f] == k] for k in range(teile)], summe
+
+
+def messbar(command) -> bool:
+    """Nur pytest schreibt eine Messung, und nur, wenn der Befehl nicht selbst eine verlangt oder abschaltet."""
+    text = " ".join(command)
+    return "pytest" in text and not re.search(r"--junit-?xml|no:junitxml", text)
+
+
+def dauer_messen(parts, run_tmp: Path) -> dict:
+    """{Datei: Sekunden} aus den junit-Dateien der Teile. classname ist der Modulpfad, dahinter stehen Klassen."""
+    aus = {}
+    for k, files in enumerate(parts, 1):
+        module = {f[:-3].replace("/", "."): f for f in files}
+        aus.update(dict.fromkeys(files, 0.0))
+        for fall in ET.parse(str(run_tmp / f"teil{k}.xml")).getroot().iter("testcase"):
+            name = fall.get("classname") or ""
+            while name and name not in module:
+                name = name.rpartition(".")[0]
+            if name:
+                aus[module[name]] += float(fall.get("time") or 0)
+    return aus
+
+
+def dauer_merken(root: Path, parts, run_tmp: Path, out) -> None:
+    """Nach einem grünen Lauf. Scheitert die Messung, bleibt die vorige; das Ergebnis des Laufs ändert sie nie."""
+    ziel = _dauer_pfad() / f"{root.name}.json"
+    neu = ziel.with_suffix(f".{os.getpid()}.neu")
+    try:
+        dauer = dauer_messen(parts, run_tmp)
+        neu.write_text(json.dumps({"teile": len(parts), "dauer": {f: round(s, 2) for f, s in dauer.items()},
+                                   "ort": {f: k for k, files in enumerate(parts) for f in files}}), encoding="utf-8")
+        os.replace(neu, ziel)
+        log(out, f"Dauer je Testdatei gemerkt ({len(dauer)} Dateien)")
+    except (OSError, ValueError, ET.ParseError) as e:
+        log(out, f"Dauer je Testdatei nicht gemerkt ({type(e).__name__}), der Lauf zählt trotzdem")
+
+
+def teile_rechnen(run_id, root: Path, workdir: Path, command, env, run_tmp: Path, teile: int, timeout, out, *,
+                  gemeinsam=False) -> int:
+    """Aufteilen, rechnen und bei Grün die Dauer für den nächsten Lauf merken."""
+    parts = split_files(root, workdir, teile, out)
+    messen = messbar(command)
+    rc = run_parts(run_id, workdir, command, env, run_tmp, parts, timeout, out, gemeinsam=gemeinsam, messen=messen)
+    if rc == 0 and messen:
+        dauer_merken(root, parts, run_tmp, out)
+    return rc
+
+
+def split_files(root: Path, workdir: Path, teile: int, out):
+    """Testdateien auf die Teile: nach gemessener Dauer (#7638), ohne Messung sortiert reihum. Je Teil bleibt die
+    sortierte Reihenfolge (wie release.yml #3718)."""
+    muster = repo_conf(root).get("TEST_DATEIEN", "tests/test_*.py").split()
+    bad = [m for m in muster if not GLOB_RE.match(m)]
+    if bad or not muster:
+        log(out, f"TEST_DATEIEN: ungültiges Muster {bad[0] if bad else ''!r}")
+        raise SystemExit(2)
+    wr = workdir.resolve()
+    ohne_f = root / ".studio-test" / "ohne"
+    ohne = [x for x in (ohne_f.read_text(errors="replace").split() if ohne_f.is_file() else []) if GLOB_RE.match(x)]
+    files = sorted({str(f.relative_to(workdir)) for m in muster for f in workdir.glob(m)
+                    if f.is_file() and str(f.resolve()).startswith(str(wr) + "/")})
+    if ohne:
+        vorher = len(files)
+        files = [f for f in files if not any(fnmatch.fnmatch(f, o) for o in ohne)]
+        log(out, f"ohne {' '.join(ohne)}: {vorher - len(files)} Dateien ausgelassen")
+    if not files:
+        log(out, f"TEST_DATEIEN: keine Datei für {' '.join(muster)}")
+        raise SystemExit(2)
+    dauer, bisher = dauer_lesen(root, teile)
+    verteilt = nach_dauer(files, teile, dauer, bisher)
+    if verteilt is None:
+        log(out, "Dateien reihum verteilt, noch keine Messung")
+        return [files[k::teile] for k in range(teile) if files[k::teile]]
+    parts, summe = verteilt
+    log(out, f"Dateien nach Dauer verteilt, erwartet {' / '.join(f'{s:.0f}' for s in summe)} s, "
+             f"ohne Messwert {sum(f not in dauer for f in files)}")
+    return [p for p in parts if p]
+
+
+def run_parts(run_id, workdir, command, env, run_tmp, parts, timeout, out, *, gemeinsam=False, messen=False):
+    """Startet je Teil einen Prozess mit eigenem TMPDIR und Log. rc 0 nur, wenn alle Teile 0 liefern.
+    #6795: Das Aufraeumen ist ab dem ersten Start gesichert; jedes Kind kommt im selben aufgeschobenen Block in die
+    Liste, in dem es entsteht (Cloud-worker2 M1)."""
+    t0 = time.time()
+    procs = []
+    waechter = None
+    fertig = False
+    try:
+        for k, files in enumerate(parts, 1):
+            tdir = run_tmp / f"teil{k}"
+            tdir.mkdir(mode=0o700)
+            logf = open(RUNS / f"{run_id}.teil{k}.log", "wb")
+            with abbruch_aufgeschoben():
+                try:
+                    voll = command + files + ([f"--junitxml={run_tmp / f'teil{k}.xml'}"] if messen else [])
+                    cmd = voll if gemeinsam else mit_vorrang(voll)
+                    p = subprocess.Popen(cmd, cwd=workdir,
+                                         env={**env, "TMPDIR": str(tdir), "STUDIO_TEIL": str(k)}, stdout=logf,
+                                         stderr=subprocess.STDOUT, start_new_session=not gemeinsam)
+                except BaseException:
+                    logf.close()
+                    raise
+                procs.append((k, p, logf, len(files)))
+        log(out, f"{len(parts)} Teile gestartet ({sum(n for *_, n in procs)} Dateien)")
+        if not gemeinsam:  # Für Kurzläufe überwacht der äußere Prozess Zeit und Speicher.
+            waechter = SpeicherWaechter([p.pid for _k, p, _logf, _n in procs], speicher_grenze_gb(), out).start()
+        rc = _teile_abwarten(run_id, procs, t0, timeout, out, waechter)
+        fertig = True
+        return rc
+    finally:
+        # #6795: Endet der Lauf mit einer Ausnahme (Abbruch, Client weg, Fehler), laufen die Teile sonst weiter.
+        if not fertig or any(p.poll() is None for _k, p, _logf, _n in procs):
+            reste_beenden([p for _k, p, _logf, _n in procs], out, "Abbruch", gemeinsam=gemeinsam)
+        if waechter is not None:
+            waechter.stop()
+
+
+def _teile_abwarten(run_id, procs, t0, timeout, out, waechter):
+    """Wartet auf alle Teile; Zeitlimit wie bisher, rc 123, wenn der Speicherwächter abgebrochen hat."""
+    deadline = t0 + timeout if timeout is not None else None
+    rcs = {}
+    while len(rcs) < len(procs):
+        for k, p, logf, n in procs:
+            if k in rcs or p.poll() is None:
+                continue
+            rcs[k] = p.returncode
+            logf.close()
+            text = (RUNS / f"{run_id}.teil{k}.log").read_text(errors="replace").splitlines()
+            wichtig = [x for x in text if x.startswith(("FAILED", "ERROR"))][:50]
+            log(out, f"Teil {k}/{len(procs)} rc={p.returncode} nach {time.time() - t0:.0f} s ({n} Dateien)")
+            for x in wichtig + text[-1:]:
+                out.write(f"  [{k}] {x}\n")
+            out.flush()
+        if deadline is not None and len(rcs) < len(procs) and time.time() > deadline:
+            for k, p, logf, n in procs:
+                if k not in rcs:
+                    for sig in (signal.SIGTERM, signal.SIGKILL):
+                        try:
+                            os.killpg(p.pid, sig)
+                            p.wait(timeout=5)
+                            break
+                        except ProcessLookupError:
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+                    rcs[k] = 124
+                    logf.close()
+            log(out, f"Zeitlimit {timeout} s überschritten, abgebrochen")
+            return 124
+        time.sleep(0.5)
+    if waechter is not None and waechter.ausgeloest:
+        return RC_SPEICHER
+    bad = [rc for rc in rcs.values() if rc != 0]
+    return bad[0] if bad else 0
+
+
+# #6959. pg_ctl entkoppelt den Postmaster. Auch ein gesunder Postmaster
+# hat dann als Elternprozess 1. Über den Lauf entscheidet die Ordnersperre.
+_PG_ALT = Path("/tmp")
+_PG_NAME = re.compile(r"agpg[a-z0-9_]{8}")
+RC_TESTDATENBANK = 77
+
+
+def _pg_aktiv():
+    konto = pwd.getpwuid(os.geteuid())
+    return (konto.pw_name in ("agentos-ci", "agentos-release")
+            and CI == Path(konto.pw_dir) / "ci")
+
+
+def _pg_ausgabe(*cmd):
+    return subprocess.run(cmd, check=True, capture_output=True, timeout=8,
+                          env={"LC_ALL": "C"}, encoding="utf-8", errors="replace").stdout
+
+
+def _pg_frei():
+    grenze = int(_pg_ausgabe("/usr/sbin/sysctl", "-n", "kern.sysv.shmmni"))
+    text = _pg_ausgabe("/usr/bin/ipcs", "-m")
+    kopf, trenner, zeilen = text.partition("Shared Memory:")
+    if not trenner or "ID" not in kopf:
+        raise ValueError("ipcs ohne Kopf")
+    belegt = 0
+    for z in zeilen.splitlines():
+        if z.strip():
+            if not re.match(r"^\s*m\s+\d+\s", z):
+                raise ValueError("ipcs unbekannt")
+            belegt += 1
+    return grenze - belegt
+
+
+def _pg_prozesse():
+    tabelle = _pg_ausgabe("/bin/ps", "-axww", "-o", "uid=,pid=,ppid=,command=")
+    prozesse = {}
+    for z in tabelle.splitlines():
+        felder = z.split(None, 3)
+        if len(felder) == 4 and felder[0] == str(os.geteuid()):
+            prozesse[int(felder[1])] = (int(felder[2]), felder[3].split())
+    if os.getpid() not in prozesse:
+        raise ValueError("ps unvollständig")
+    return prozesse
+
+
+@contextlib.contextmanager
+def _pg_ordner(pfad):
+    fd = os.open(pfad, _ORDNER_OEFFNEN)
+    try:
+        if os.fstat(fd).st_uid != os.geteuid():
+            raise PermissionError("fremder Ordner")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _pg_beleg(ordner, prozesse, *, alt=False):
+    """Nur der eigene postmaster.pid samt passendem Aufruf von wegwerf_pg.
+    Im Altbestand ohne Sperre zusätzlich laufenden Start und Wächter ausnehmen."""
+    if not _PG_NAME.fullmatch(ordner.name):
+        return None
+    try:
+        with _pg_ordner(ordner), _pg_ordner(ordner / "d") as dfd:
+            fd = os.open("postmaster.pid", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dfd)
+            with os.fdopen(fd, "rb") as datei:
+                st = os.fstat(fd)
+                if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_nlink != 1):
+                    return None
+                zeilen = datei.read(4096).decode("utf-8").splitlines()
+    except UnicodeError:
+        return None
+    except OSError as e:
+        if e.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR, errno.EACCES):
+            raise
+        return None
+    if len(zeilen) < 5 or not all(zeilen[i].isdigit() for i in (0, 2, 3)):
+        return None
+    pid, start, port = int(zeilen[0]), int(zeilen[2]), zeilen[3]
+    # macOS behält -D unter /tmp in postmaster.pid bei, auch wenn /tmp
+    # auf /private/tmp zeigt. Nur die beiden Schreibweisen des eigenen
+    # Datenordners gelten, der Prozessaufruf muss weiterhin genau passen.
+    daten = ordner / "d"
+    if (pid <= 1 or Path(zeilen[1]) not in (daten, daten.resolve())
+            or zeilen[4] != str(ordner)):
+        return None
+    vater, args = prozesse.get(pid, (None, []))
+    if (not args or Path(args[0]).name != "postgres" or
+            args[1:11] != ["-D", str(ordner / "d"), "-p", port, "-k", str(ordner),
+                           "-c", "listen_addresses=", "-c", "fsync=off"]):
+        return None
+    if alt:
+        if vater != 1 or time.time() - start < 90:
+            return None
+        if any(andere != pid and (str(ordner) in cmd or str(ordner / "d") in cmd)
+               for andere, (_, cmd) in prozesse.items()):
+            return None
+    return pid, start, st.st_dev, st.st_ino
+
+
+def _pg_beenden(ordner, prozesse, out, *, alt=False):
+    beleg = _pg_beleg(ordner, prozesse, alt=alt)
+    if not beleg or _pg_beleg(ordner, _pg_prozesse(), alt=alt) != beleg:
+        return
+    try:
+        os.kill(beleg[0], signal.SIGINT)  # PostgreSQL Fast Shutdown
+    except ProcessLookupError:
+        return
+    ende = time.monotonic() + 8
+    while _pg_beleg(ordner, _pg_prozesse(), alt=alt) == beleg:
+        if time.monotonic() >= ende:
+            raise TimeoutError("Testdatenbank läuft weiter")
+        threading.Event().wait(0.05)
+    log(out, "verwaiste Testdatenbank beendet" if alt else "Testdatenbank des Laufs beendet")
+
+
+def _pg_raeumen(lauf, lfd, prozesse, out):
+    """Aufrufer hält die Sperre. Nur identifizierte Cluster entfernen."""
+    for name in os.listdir(lfd):
+        if not _PG_NAME.fullmatch(name):
+            continue
+        ordner = lauf / name
+        try:
+            st = os.stat(name, dir_fd=lfd, follow_symlinks=False)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+                continue
+            _pg_beenden(ordner, prozesse, out)
+            if (ordner / "d" / "postmaster.pid").exists() or any(
+                    str(ordner / "d") in cmd for _, cmd in _pg_prozesse().values()):
+                log(out, "Testdatenbank nicht eindeutig beendet, Ordner bleibt stehen")
+                continue
+            _weg_relativ(lfd, name, st)
+        except FileNotFoundError:  # der eigene Wächter kam zuvor
+            continue
+    if not os.listdir(lfd) and os.path.samestat(os.fstat(lfd), lauf.lstat()):
+        lauf.rmdir()
+
+
+def _pg_vorher(basis, out):
+    prozesse = _pg_prozesse()
+    for lauf in basis.iterdir():
+        if not RUN_RE.fullmatch(lauf.name) or not stat.S_ISDIR(lauf.lstat().st_mode):
+            continue
+        with _pg_ordner(lauf) as lfd:
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue  # dieser Lauf rechnet oder räumt noch auf
+            _pg_raeumen(lauf, lfd, prozesse, out)
+    # Alte Testhelfer haben keinen Laufordner. Kein Durchsuchen fremder /tmp-Verzeichnisse.
+    for vater, cmd in prozesse.values():
+        if vater == 1 and len(cmd) >= 3 and Path(cmd[0]).name == "postgres" and cmd[1] == "-D":
+            ordner = Path(cmd[2]).parent
+            if ordner.parent == _PG_ALT and Path(cmd[2]).name == "d":
+                _pg_beenden(ordner, prozesse, out, alt=True)
+
+
+@contextlib.contextmanager
+def testdatenbanken(run_id, takt, out):
+    if not _pg_aktiv():
+        yield
+        return
+    if not RUN_RE.fullmatch(run_id):
+        raise SystemExit(2)
+    basis = CI / "pg"
+    lauf = basis / run_id
+    fehler = (OSError, ValueError, subprocess.SubprocessError)
+    with contextlib.ExitStack() as stack:
+        try:
+            basis.mkdir(mode=0o700, exist_ok=True)
+            with _pg_ordner(basis) as bfd:
+                # Ordner anlegen und sperren ohne Lücke für einen zweiten Starter.
+                fcntl.flock(bfd, fcntl.LOCK_EX)
+                _pg_vorher(basis, out)
+                if takt and _pg_frei() < 8:
+                    log(out, "studio: kein Platz für Testdatenbanken")
+                    raise SystemExit(RC_VORRANG)  # studio voll, kein Urteil über den Code
+                lauf.mkdir(mode=0o700)
+                lfd = stack.enter_context(_pg_ordner(lauf))
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except fehler as e:
+            log(out, f"Testdatenbanken vor dem Start nicht prüfbar ({type(e).__name__})")
+            raise SystemExit(RC_TESTDATENBANK) from e
+        try:
+            yield
+        finally:
+            # Auch bei Abbruch den Deskriptor bis nach dem Stoppen halten.
+            with abbruch_aufgeschoben():
+                try:
+                    with _pg_ordner(basis) as bfd:
+                        fcntl.flock(bfd, fcntl.LOCK_EX)
+                        _pg_raeumen(lauf, lfd, _pg_prozesse(), out)
+                except fehler as e:
+                    log(out, f"Aufräumen der Testdatenbanken unvollständig ({type(e).__name__})")
+
+
+def vorbereiten(root, workdir, setup, run_tmp, out):
+    env = {"HOME": str(HOME), "LANG": "en_US.UTF-8", "CI": "1", "STUDIO_CI": "1",
+           "TMPDIR": str(run_tmp), "PATH": BREW_PATH,
+           # Absturzberichte von Chrome gehen sonst nach ~/Library des Benutzers, auch mit umgesetztem HOME und
+           # `--disable-breakpad`: Vom 8. bis 24.12.2026 waren es 7.300 mit 11,4 GB (#8184). Der Aufräumer kommt dort
+           # nicht heran (als LaunchDaemon PermissionError, über SSH nicht). Hier gehen sie mit dem Lauf.
+           "BREAKPAD_DUMP_LOCATION": str(run_tmp / "absturz")}
+    if _pg_aktiv():
+        env["STUDIO_TEST_PG_DIR"] = str(CI / "pg" / run_tmp.name)
+    run_tmp.mkdir(parents=True, exist_ok=True, mode=0o700)
+    browser = browser_namen(repo_conf(root), out) if setup in ("python", "node") else []
+    if setup == "python":
+        extra = repo_conf(root).get("TEST_PIP", "").split()
+        bad = [x for x in extra if not PIP_SPEC_RE.match(x)]
+        if bad:
+            log(out, f"TEST_PIP: ungültige Angabe {bad[0]!r} (nur Paket[extra]==Version)")
+            raise SystemExit(2)
+        env.update(prepare_python(workdir, ["requirements.lock", "requirements.txt", "requirements-dev.txt",
+                                            "requirements-test.txt"], out, extra, root=root))
+        if browser:
+            env.update(prepare_browser(playwright_python(env), env.get("PATH", BREW_PATH), browser, out))
+    elif setup == "node":
+        env.update(prepare_node(workdir, out))
+        if browser:
+            env.update(prepare_browser(playwright_node(workdir, out), env.get("PATH", BREW_PATH), browser, out))
+    build_git_index(root, out)
+    raise_nofile(out)
+    # Eigenes Home je Lauf: Das echte Home gehört root, und Tests sollen ohnehin kein fremdes
+    # Home verändern (cloud-api schreibt nach ~/.cloud-api-bots). Abhängigkeiten sind schon bereit.
+    (run_tmp / "home").mkdir(mode=0o700)
+    env["HOME"] = str(run_tmp / "home")
+    return env
+
+
+class Verdraengt(Abbruch):
+    """Der Takt übernimmt studio nach Beginn des Entwicklungslaufs."""
+
+
+def warten_mit_vorrang(p, rest):
+    """Die unveränderte Frist gilt über alle Abfragen. Kein Abbruch durch eine flüchtige Platzprüfung."""
+    ende = time.monotonic() + rest
+    belegt = False
+    while True:
+        try:
+            return p.wait(timeout=min(0.5, max(0, ende - time.monotonic())))
+        except subprocess.TimeoutExpired:
+            if time.monotonic() >= ende:
+                raise
+            jetzt = suite_laeuft()
+            if belegt and jetzt and p.poll() is None:
+                _ABBRUCH["geworfen"] = True  # wie bei SIGTERM darf kein zweiter Abbruch das Aufräumen unterbrechen
+                raise Verdraengt(RC_VERDRAENGT)
+            belegt = jetzt
+
+
+def gruppe_rechnen(run_id, root, workdir, setup, teile, *command, mac=False):
+    """Privater Kindprozess, kein Gate-Befehl. Die feste Gruppe behält ihre Priorität auch bei der Aufteilung."""
+    if mac and not mac_last_ok():  # unter der echten Bausperre, noch vor der Einrichtung
+        die("Mac inzwischen belegt", RC_VORRANG)
+    os.environ.pop("AGENTOS_SCHWER_ORDNER", None)
+    root, workdir = Path(root), Path(workdir)
+    run_tmp = CI / "tmp" / run_id
+    env = vorbereiten(root, workdir, setup, run_tmp, sys.stdout)
+    if int(teile) == 1:
+        # exec schließt Deskriptoren, die nicht vererbbar sind, und mit ihnen die Sperren der Umgebung (45168). Das
+        # gestartete Programm hält sie bis zu seinem Ende. Lässt ein Test einen Prozess zurück, der sie geerbt hat, bleibt
+        # die Umgebung stehen, bis er endet.
+        for fd in _CACHES_IN_NUTZUNG:
+            os.set_inheritable(fd, True)
+        os.execvpe(command[0], command, env)
+    # Auch ein direktes Signal an den Leiter der Teile durchläuft deren Aufräumpfad (#6795).
+    abbruch_vorbereiten()
+    return teile_rechnen(run_id, root, workdir, list(command), env, run_tmp, int(teile), None, sys.stdout, gemeinsam=True)
+
+
+def execute(run_id, meta, root, workdir, setup, command, timeout, wait_max, out, teile=1):
+    kurz = meta.get("kurz") is True
+    mac = mac_rolle()
+    takt = rolle() == "takt"
+    normal = not (kurz or mac or takt)
+    im_kind = not takt
+    vorrang_fh = vorrang_nehmen(out) if takt else None
+    try:
+        if kurz or mac:
+            slot_fh, slot, waited = take_slot(out, wait_max, kurz=True)
+        else:
+            slot_fh, slot, waited = take_slot(out, wait_max, takt_beachten=not takt)
+    except SystemExit as e:
+        # Kein Platz oder Takt-Suite: Der Lauf hat nie begonnen. Status nicht auf „läuft“ stehen lassen (#6518).
+        if vorrang_fh is not None:
+            vorrang_fh.close()
+        meta.update({"status": "abgebrochen" if isinstance(e, Abbruch) else "abgewiesen",
+                     "rc": e.code if isinstance(e.code, int) else 1, "ende": time.time()})
+        (RUNS / f"{run_id}.json").write_text(json.dumps(meta))
+        raise
+    rc = 1
+    abgewiesen = abgebrochen = False
+    # Eigenes TMPDIR je Lauf: Parallele Läufe teilen sich sonst z. B. $TMPDIR/daten (cloud-api).
+    run_tmp = CI / "tmp" / run_id
+    try:
+        def warten(halter):
+            log(out, f"Arbeitsbereich {root.name} belegt von Lauf {halter}, warte …")
+        with Lock(root.parent / f"{root.name}.lock", run_id, warten), testdatenbanken(run_id, takt, out):
+            if normal and takt_laeuft():              # Takt begann waehrend des Wartens auf den Arbeitsbereich
+                log(out, TAKT_GRUND)
+                raise SystemExit(RC_VORRANG)
+            platz = "Mac" if mac else ("Kurzplatz" if kurz else f"Platz {slot}/{MAX_SLOTS}")
+            log(out, f"Lauf {run_id} · {platz} · wartete {waited:.0f} s")
+            t0 = time.monotonic()
+            if im_kind:
+                # Eine eigene Prozessgruppe für die ganze Arbeit, einschließlich Einrichtung und aller Teile.
+                modus = "_mac" if mac else ("_kurz" if kurz else "_normal")
+                cmd = mit_vorrang([sys.executable, "-I", "-u", str(Path(__file__).resolve()), modus,
+                                   run_id, str(root), str(workdir), setup, str(teile), *command], kurz=kurz or mac)
+                env = {"HOME": str(HOME), "PATH": BREW_PATH, "LANG": "en_US.UTF-8"}
+                if mac:
+                    schwer = mac_sperre()
+                    if not schwer:
+                        die("Gemeinsame Bausperre fehlt", RC_VORRANG)
+                    env["AGENTOS_SCHWER_ORDNER"] = os.environ["AGENTOS_SCHWER_ORDNER"]
+                    cmd = [schwer, "--name", f"studio-test:{root.name}", "--warten", "0", "--", *cmd]
+                if "STUDIO_CI_PYTHON" in os.environ:
+                    env["STUDIO_CI_PYTHON"] = os.environ["STUDIO_CI_PYTHON"]
+            else:
+                env = vorbereiten(root, workdir, setup, run_tmp, out)
+                t0 = time.monotonic()
+                if teile > 1:
+                    rc = teile_rechnen(run_id, root, workdir, command, env, run_tmp, teile, timeout, out)
+                    log(out, f"Ende rc={rc} nach {time.monotonic() - t0:.1f} s")
+                    return rc
+                cmd = mit_vorrang(command)
+            p, waechter, fertig = None, None, False
+            try:
+                with abbruch_aufgeschoben():        # #6795 M1: das Kind ist ab seinem Start in `p`
+                    p = subprocess.Popen(cmd, cwd=workdir, env=env, stdin=subprocess.DEVNULL if im_kind else None,
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+
+                def pump():
+                    for line in iter(p.stdout.readline, b""):
+                        out.write(line.decode("utf-8", "replace"))
+                        out.flush()
+                reader = threading.Thread(target=pump, daemon=True)
+                reader.start()
+                waechter = SpeicherWaechter([p.pid], speicher_grenze_gb(), out).start()
+                try:
+                    rest = max(0, timeout - (time.monotonic() - t0)) if im_kind else timeout
+                    rc = warten_mit_vorrang(p, rest) if normal else p.wait(timeout=rest)
+                except subprocess.TimeoutExpired:
+                    if im_kind:
+                        reste_beenden([p], out, "Zeitgrenze", sofort=kurz or mac)
+                        if kurz:
+                            log(out, "Kurzlauf zu lang, bitte mit --normal starten")
+                    else:
+                        for sig in (signal.SIGTERM, signal.SIGKILL):
+                            try:
+                                os.killpg(p.pid, sig)
+                                p.wait(timeout=5)
+                                break
+                            except ProcessLookupError:
+                                break
+                            except subprocess.TimeoutExpired:
+                                continue
+                    log(out, f"Zeitlimit {timeout} s überschritten, abgebrochen")
+                    rc = 124
+                fertig = True
+            finally:
+                if p is not None and (not fertig or (not im_kind and p.poll() is None)):     # #6795: Abbruch, Client weg, Fehler
+                    reste_beenden([p], out, "Abbruch")
+                if waechter is not None:
+                    waechter.stop()
+            if waechter.ausgeloest:
+                rc = RC_SPEICHER
+            reader.join(timeout=5)
+            if normal and teile > 1 and rc == RC_ABBRUCH:
+                raise Abbruch(rc)
+            log(out, f"Ende rc={rc} nach {time.monotonic() - t0:.1f} s")
+    except SystemExit as e:
+        rc = e.code if isinstance(e.code, int) else 1
+        abgewiesen = rc == RC_VORRANG
+        if isinstance(e, Abbruch):
+            abgebrochen = True
+            if isinstance(e, Verdraengt):
+                meta["grund"] = "Lauf vom Takt verdrängt, bitte nach Ende der Takt-Suite neu starten"
+                log(out, f"{meta['grund']} (rc {rc})")
+            else:
+                log(out, f"Lauf abgebrochen ({_ABBRUCH['grund'] or 'Signal'}), rc {rc}")
+    finally:
+        slot_fh.close()
+        if vorrang_fh is not None:
+            vorrang_fh.close()                          # gibt den Vorrang frei (#6518)
+        shutil.rmtree(run_tmp, ignore_errors=True)
+        meta.update({"status": "abgewiesen" if abgewiesen else "abgebrochen" if abgebrochen else "fertig", "rc": rc,
+                     "ende": time.time()})
+        (RUNS / f"{run_id}.json").write_text(json.dumps(meta))
+    return rc
+
+
+def _meta_lesen(p: Path) -> dict:
+    """Die Angaben eines Laufs. Der Lauf schreibt sie an Ort und Stelle neu, ein Leser kann dazwischen eine leere Datei treffen."""
+    for _ in range(10):
+        try:
+            return json.loads(p.read_text())
+        except ValueError:
+            time.sleep(0.1)
+    die("Angaben zum Lauf nicht lesbar", 1)
+
+
+def cmd_status(args):
+    if len(args) != 1 or not RUN_RE.match(args[0]):
+        die("status <lauf-id>")
+    p = RUNS / f"{args[0]}.json"
+    if not p.is_file():
+        die("unbekannter Lauf", 3)
+    nachgefragt(args[0])
+    d = _meta_lesen(p)
+    if d.get("status") == "läuft" and d.get("pid") and not _lebt(d["pid"]):
+        d = _meta_lesen(p)                              # gerade eben fertig geworden?
+        if d.get("status") == "läuft":
+            d["status"] = "verloren"                    # Prozess weg ohne Ergebnis, etwa nach einem Neustart von studio
+    print(json.dumps(d))
+    return 0
+
+
+def cmd_log(args):
+    if len(args) != 1 or not RUN_RE.match(args[0]):
+        die("log <lauf-id>")
+    p = RUNS / f"{args[0]}.log"
+    if not p.is_file():
+        die("kein Log", 3)
+    nachgefragt(args[0])
+    sys.stdout.write(p.read_text(errors="replace"))
+    for t in sorted(RUNS.glob(f"{args[0]}.teil*.log"), key=lambda x: int(x.name.rsplit("teil", 1)[1][:-4])):
+        sys.stdout.write(f"\n===== {t.name} =====\n" + t.read_text(errors="replace"))
+    return 0
+
+
+def cmd_ping(_args):
+    load = os.getloadavg()[0]
+    busy = 0
+    for i in range(1, MAX_SLOTS + 1):
+        fh = open(SLOTS / f"{i}.lock", "w") if SLOTS.exists() else None
+        if fh is None:
+            break
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        except BlockingIOError:
+            busy += 1
+        fh.close()
+    print(json.dumps({"ok": True, "load": round(load, 2), "slots": MAX_SLOTS, "belegt": busy,
+                      "kerne": os.cpu_count()}))
+    return 0
+
+
+def _marke_zeit(st) -> float:
+    """Nur eine Marke mit Inhalt zählt als Nutzung; eine leere legt der Aufräumer beim Sperren an."""
+    return st.st_mtime if st is not None and stat.S_ISREG(st.st_mode) and st.st_size > 0 else 0.0
+
+
+def _zuletzt_genutzt(d: Path) -> float:
+    """Spätere von Marke (Sync, Lauf) und mtime des Ordners; Arbeitsbereiche von vor der Marke haben nur das mtime.
+    Ist der Ordner weg, gilt er als eben genutzt und bleibt außen vor."""
+    try:
+        marke = (_genutzt_pfad() / d.name).lstat()
+    except FileNotFoundError:
+        marke = None
+    try:
+        return max(_marke_zeit(marke), d.lstat().st_mtime)
+    except FileNotFoundError:
+        return time.time()
+
+
+def _belegt(d: Path) -> int:
+    """Belegter Platz in Bytes, ohne Links zu folgen. Eine während der Messung verschwundene Datei hat keinen Platz
+    mehr; jeder andere Fehler wirft, dann gilt die Grenze als unbekannt."""
+    def fehler(e):
+        raise e
+    n = 0
+    for wurzel, _ordner, dateien in os.walk(d, onerror=fehler):
+        for name in dateien:
+            try:
+                n += os.lstat(os.path.join(wurzel, name)).st_blocks * 512
+            except FileNotFoundError:
+                continue
+    return n
+
+
+def _ws_grenze() -> float:
+    roh = os.environ.get("STUDIO_CI_WS_GB", "")
+    try:
+        return max(float(roh), 1.0) if roh else WS_GRENZE_GB_VORGABE
+    except ValueError:
+        die("STUDIO_CI_WS_GB: Zahl in GB")
+
+
+def _cache_weg(d: Path, fehler: list) -> int:
+    """Eine venv oder node_modules löschen, wenn sie seit CACHE_TAGE niemand genommen hat. Geprüft und gelöscht wird unter
+    der Sperre des Schlüssels (kein Lauf nimmt oder baut sie gerade) und der exklusiven Sperre des Ordners (kein laufender
+    Lauf benutzt sie, `_cache_nehmen`). Ist eine davon belegt, bleibt sie. 1, wenn gelöscht."""
+    def belegt(_halter):
+        raise BlockingIOError
+    try:
+        with Lock(d.parent / f"{d.name}.lock", beim_warten=belegt):
+            fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if time.time() - os.fstat(fd).st_mtime <= CACHE_TAGE * 86400:
+                    return 0
+                shutil.rmtree(d)
+            finally:
+                os.close(fd)
+    except (BlockingIOError, FileNotFoundError):
+        return 0
+    except OSError as e:
+        fehler.append(f"{d.parent.name}/{d.name}: {type(e).__name__}")
+        return 0
+    return 1
+
+
+def _bereich_weg(d: Path, noch_weg, fehler: list) -> int:
+    """Unter der exklusiven Sperre der Marke neu messen und löschen (#37 M1). Hält ein Sync oder Lauf die Marke, oder
+    zeigt die frisch gelesene Nutzung, dass er nicht mehr weg soll (`noch_weg`), bleibt er. 1, wenn gelöscht."""
+    try:
+        fd = _marke(d.name, fcntl.LOCK_EX, warten=False)
+    except OSError as e:
+        fehler.append(f"ws/{d.name}: Marke {type(e).__name__}")
+        return 0
+    if fd is None:
+        return 0
+    try:
+        try:
+            ordner = d.lstat()
+        except FileNotFoundError:
+            return 0
+        if not stat.S_ISDIR(ordner.st_mode) or not noch_weg(max(_marke_zeit(os.fstat(fd)), ordner.st_mtime)):
+            return 0
+        try:
+            shutil.rmtree(d)
+        except OSError as e:
+            fehler.append(f"ws/{d.name}: {type(e).__name__}")
+            return 0
+        _marke_loeschen(d.name)                     # noch unter der Sperre; ein wartender Sync legt sie neu an
+        return 1
+    finally:
+        os.close(fd)
+
+
+def _marken_putzen(fehler: list) -> None:
+    """Marken ohne Arbeitsbereich entfernen, jede unter ihrer Sperre. Was sich nicht als Marke sperren lässt (Link,
+    FIFO, Hardlink, Lesefehler), bleibt stehen und wird gemeldet (rc 1); gelöscht wird nie ohne Sperre (#37 M1)."""
+    ordner = _genutzt_ordner()
+    try:
+        namen = os.listdir(ordner)
+    finally:
+        os.close(ordner)
+    for name in namen:
+        if (WS / name).is_dir() and not (WS / name).is_symlink():
+            continue
+        try:
+            fd = _marke(name, fcntl.LOCK_EX, warten=False)
+        except OSError as e:
+            fehler.append(f"ws-genutzt/{name}: {type(e).__name__}")
+            continue
+        if fd is None:
+            continue
+        try:
+            if not ((WS / name).is_dir() and not (WS / name).is_symlink()):
+                _marke_loeschen(name)
+        finally:
+            os.close(fd)
+
+
+def _sperren_putzen(alt, fehler: list) -> int:
+    """Verwaiste Sperrdateien `WS/<name>.lock` (#6698): Arbeitsbereich belegt abwesend, reguläre Datei, mtime alt.
+    Gelöscht wird unter der exklusiven Marke von `<name>` und nach erneuter Prüfung; ein wartender `Lock` öffnet dann
+    neu. Ein anderer Lesefehler als „nicht vorhanden“ wird gemeldet, gelöscht wird dann nichts."""
+    n = 0
+
+    def verwaist(sperre: Path, bereich: Path) -> bool:
+        try:
+            st = os.lstat(sperre)
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(st.st_mode) or not alt(st.st_mtime):
+            return False
+        try:
+            os.lstat(bereich)
+        except FileNotFoundError:
+            return True
+        return False
+
+    for eintrag in sorted(os.listdir(WS)) if WS.exists() else []:
+        name = eintrag[:-len(".lock")]
+        if not eintrag.endswith(".lock") or not NAME_RE.fullmatch(name):
+            continue
+        sperre, bereich = WS / eintrag, WS / name
+        try:
+            if not verwaist(sperre, bereich):
+                continue
+            fd = _marke(name, fcntl.LOCK_EX, warten=False)
+        except OSError as e:
+            fehler.append(f"ws/{eintrag}: {type(e).__name__}")
+            continue
+        if fd is None:
+            continue
+        try:
+            if verwaist(sperre, bereich):
+                sperre.unlink()
+                n += 1
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            fehler.append(f"ws/{eintrag}: {type(e).__name__}")
+        finally:
+            os.close(fd)
+    return n
+
+
+TMP_BLEIBT = {"kein-xdg"}                           # XDG_CONFIG_HOME der Läufe
+_ORDNER_OEFFNEN = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _eigenen_oeffnen(dfd: int, name: str, st) -> int:
+    """Ordner `name` in `dfd` öffnen. Tests legen absichtlich Ordner mit Modus 000 oder 300 an; bis #8184 blieben sie
+    stehen, und das Aufräumen endete jede Nacht mit rc 1. Fehlt nur das Recht und gehört der geprüfte Ordner (`st`) dem
+    Benutzer selbst, bekommt er u+rwx, und zwar nur genau dieser Ordner, nie das, was inzwischen unter dem Namen liegt:
+    Linux bindet ihn mit O_PATH, macOS spricht ihn über Gerät und Inode an (`/.vol/<dev>/<ino>`, geprobt 23.12.2026 mit
+    Modus 000, 100 und 300). Der Aufrufer vergleicht danach Gerät und Inode; ein ausgetauschter Ordner wird nicht
+    geleert. Fremde Ordner bleiben stehen: PermissionError."""
+    try:
+        return os.open(name, _ORDNER_OEFFNEN, dir_fd=dfd)
+    except PermissionError:
+        if st.st_uid != os.geteuid():
+            raise
+    if hasattr(os, "O_PATH"):
+        pfd = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+        try:
+            ist = os.fstat(pfd)
+            if (ist.st_dev, ist.st_ino) != (st.st_dev, st.st_ino):
+                raise OSError(errno.ESTALE, "Ordner wurde ausgetauscht")
+            os.chmod(f"/proc/self/fd/{pfd}", stat.S_IRWXU)
+        finally:
+            os.close(pfd)
+    else:
+        os.chmod(f"/.vol/{st.st_dev}/{st.st_ino}", stat.S_IRWXU)
+    return os.open(name, _ORDNER_OEFFNEN, dir_fd=dfd)
+
+
+class _Zeitgrenze(Exception):
+    """Die Frist oder die Zahl der Versuche eines Laufs ist erreicht. Kein OSError: Das zählt nicht als Fehler."""
+
+
+def _weg_relativ(dfd: int, name: str, st, frist=None) -> None:
+    """`name` in `dfd` löschen, Ordner rekursiv über Deskriptoren, nie über einen Pfad und nie über einen Link.
+    `st` ist der geprüfte Stand; weicht der geöffnete Ordner ab, wirft es. Rechte ändert es am geöffneten Ordner
+    (fchmod), nur beim Öffnen eines eigenen Ordners ohne Leserecht vorher (`_eigenen_oeffnen`, #8184).
+    `frist` (time.monotonic) gilt vor jedem Löschen, auch vor rmdir auf dem Rückweg, und beim Einsammeln der Namen;
+    danach wirft es `_Zeitgrenze`, der Rest bleibt stehen."""
+    def zeit_pruefen():
+        if frist is not None and time.monotonic() >= frist:
+            raise _Zeitgrenze
+    zeit_pruefen()
+    if not stat.S_ISDIR(st.st_mode):
+        os.unlink(name, dir_fd=dfd)
+        return
+    fd = _eigenen_oeffnen(dfd, name, st)
+    try:
+        offen = os.fstat(fd)
+        if (offen.st_dev, offen.st_ino) != (st.st_dev, st.st_ino):
+            raise OSError(errno.ESTALE, "Ordner wurde ausgetauscht")
+        if stat.S_IMODE(offen.st_mode) & stat.S_IRWXU != stat.S_IRWXU:
+            os.fchmod(fd, stat.S_IRWXU)
+        with os.scandir(fd) as it:
+            kinder = []
+            for e in it:
+                zeit_pruefen()
+                kinder.append(e.name)
+        for kind in kinder:
+            try:
+                kst = os.stat(kind, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            _weg_relativ(fd, kind, kst, frist)
+    finally:
+        os.close(fd)
+    zeit_pruefen()
+    os.rmdir(name, dir_fd=dfd)
+
+
+def _zuruecklegen(tfd: int, beiseite: str, name: str, st, fehler: list) -> None:
+    """Einen frischen Eintrag, der beim Beiseitelegen mitkam, unter `name` zurücklegen, ohne etwas zu ersetzen
+    (#6698 M2a). Dateien und Links per link (scheitert, wenn `name` inzwischen belegt ist), dann unlink. Für Ordner
+    gibt es keinen ersetzungsfreien Weg: Er bleibt unter `beiseite`, gemeldet mit Ablageort (rc 1)."""
+    if not stat.S_ISDIR(st.st_mode):
+        try:
+            os.link(beiseite, name, src_dir_fd=tfd, dst_dir_fd=tfd, follow_symlinks=False)
+        except OSError:
+            pass
+        else:
+            os.unlink(beiseite, dir_fd=tfd)
+            return
+    fehler.append(f"tmp/{name}: frischer Eintrag liegt unter tmp/{beiseite}")
+
+
+def _tmp_putzen(alt, fehler: list) -> int:
+    """Reste in `CI/tmp` (#6698): Lauf-Ordner abgebrochener Läufe und lose Testdateien, mtime älter als
+    AUFRAEUMEN_TAGE. Ein Lauf dauert höchstens MAX_TAKT_TIMEOUT; was so alt ist, gehört keinem laufenden mehr. `tmp` ist
+    über einen Deskriptor gebunden; jeder Eintrag wird erst unter einen Zufallsnamen beiseitegelegt und dort geprüft.
+    Ein frischer Ersatz unter dem alten Namen kommt ohne Ersetzen zurück (`_zuruecklegen`)."""
+    try:
+        tfd = os.open(str(CI / "tmp"), _ORDNER_OEFFNEN)
+    except FileNotFoundError:
+        return 0
+    except OSError:
+        fehler.append("tmp ist kein Ordner")
+        return 0
+    n = 0
+    try:
+        with os.scandir(tfd) as it:
+            namen = sorted(e.name for e in it)
+        for name in namen:
+            if name in TMP_BLEIBT:
+                continue
+            try:
+                st = os.stat(name, dir_fd=tfd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                fehler.append(f"tmp/{name}: {type(e).__name__}")
+                continue
+            if not alt(st.st_mtime):
+                continue
+            beiseite = f".studio-ci-weg-{uuid.uuid4().hex}"
+            try:
+                os.rename(name, beiseite, src_dir_fd=tfd, dst_dir_fd=tfd)
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                fehler.append(f"tmp/{name}: {type(e).__name__}")
+                continue
+            try:
+                jetzt = os.stat(beiseite, dir_fd=tfd, follow_symlinks=False)
+                if (jetzt.st_dev, jetzt.st_ino) != (st.st_dev, st.st_ino) or not alt(jetzt.st_mtime):
+                    _zuruecklegen(tfd, beiseite, name, jetzt, fehler)
+                    continue
+                _weg_relativ(tfd, beiseite, jetzt)
+                n += 1
+            except OSError as e:
+                fehler.append(f"tmp/{name} (liegt unter tmp/{beiseite}): {type(e).__name__}")
+    finally:
+        os.close(tfd)
+    return n
+
+
+# --- Chrome-Kopien (#8184)
+
+KLON_NAME = re.compile(r"code_sign_clone\.[A-Za-z0-9]{6}")
+KLON_ALTER_S = 86400            # ein Lauf dauert höchstens MAX_TAKT_TIMEOUT
+KLON_HOECHSTENS = 400           # je Lauf, bei acht Läufen am Tag 3.200; neu kommen bis 1.800 (gezählt 8.–24.12.2026)
+KLON_ZEIT_S = 10 * 60           # beides schont fseventsd: Bei Millionen Dateiänderungen wuchs er auf 30 GB (#8184).
+#                                 5.094 Kopien in 47 Minuten vertrug er am 23.12.2026 ohne Zuwachs.
+
+
+def _echtes_heim_am_mac() -> bool:
+    """Chrome legt seine Kopien beim Benutzer ab, auch wenn ein Lauf HOME umsetzt. Nur mit dem echten Heim
+    darf der Aufräumer dorthin, sonst löschte ein Test die echten Dateien. Verglichen wird der Pfad, wie er dasteht: Ein
+    umgesetztes HOME, das über einen Link auf das echte Heim zeigt, zählt als umgesetzt (45147)."""
+    return sys.platform == "darwin" and str(HOME) == str(Path(pwd.getpwuid(os.geteuid()).pw_dir))
+
+
+def _klon_ordner():
+    """Ordner, in den Google Chrome auf macOS bei jedem Start eine Kopie von sich legt (`…/X/com.google.Chrome.
+    code_sign_clone`, neben dem Temp-Ordner des Benutzers). Beendet ein Test Chrome hart, bleibt sie liegen; bis zum
+    23.12.2026 waren es 5.592 mit je rund 1.600 Einträgen. Der Temp-Ordner hängt am Benutzer, nicht an HOME. Ein Lauf mit
+    umgebogenem HOME (Tests) bekommt deshalb None, sonst löschte er die echten Kopien."""
+    if not _echtes_heim_am_mac():
+        return None
+    temp = os.confstr(65537)                        # _CS_DARWIN_USER_TEMP_DIR
+    return Path(temp).parent / "X" / "com.google.Chrome.code_sign_clone" if temp else None
+
+
+def _klone_putzen(fehler: list) -> int:
+    """Kopien älter als KLON_ALTER_S, über Deskriptoren wie `_tmp_putzen`. Andere Namen und fremde Einträge bleiben."""
+    ordner = _klon_ordner()
+    if ordner is None:
+        return 0
+    try:
+        kfd = os.open(str(ordner), _ORDNER_OEFFNEN)
+    except FileNotFoundError:
+        return 0
+    except OSError as e:
+        fehler.append(f"chrome-kopien: {type(e).__name__}")
+        return 0
+    n = versuche = 0
+    ende = time.monotonic() + KLON_ZEIT_S
+    try:
+        namen = []
+        with os.scandir(kfd) as it:
+            for e in it:
+                if time.monotonic() >= ende:
+                    raise _Zeitgrenze
+                if KLON_NAME.fullmatch(e.name):
+                    namen.append(e.name)
+        for name in sorted(namen):
+            if versuche >= KLON_HOECHSTENS or time.monotonic() >= ende:
+                raise _Zeitgrenze
+            try:
+                st = os.stat(name, dir_fd=kfd, follow_symlinks=False)
+                if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid()
+                        or time.time() - st.st_mtime <= KLON_ALTER_S):
+                    continue
+                versuche += 1                   # auch ein gescheiterter Versuch ändert Dateien
+                _weg_relativ(kfd, name, st, ende)
+                n += 1
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                fehler.append(f"chrome-kopien/{name}: {type(e).__name__}")
+    except _Zeitgrenze:
+        # Eine angefangene Kopie geht im nächsten Lauf weiter, oder erst nach 24 h, wenn ihre oberste Ebene schon berührt
+        # ist (neue mtime der Wurzel).
+        print("chrome-kopien: Grenze des Laufs erreicht, Rest beim nächsten")
+    finally:
+        os.close(kfd)
+    return n
+
+
+def _takt_abwarten() -> bool:
+    """Auf das Ende einer Takt-Suite warten, höchstens AUFRAEUMEN_WARTEN_S. False, wenn sie dann noch rechnet. Beginnt eine
+    während des Aufräumens, läuft es weiter; was sie benutzt, schützen die Sperren."""
+    ende = time.monotonic() + AUFRAEUMEN_WARTEN_S
+    while True:
+        rechnet = takt_laeuft()
+        jetzt = time.monotonic()
+        if jetzt >= ende:
+            return False                            # auch wenn er gerade geendet hat: Die Frist gilt streng (45168)
+        if not rechnet:
+            return True
+        time.sleep(min(20, ende - jetzt))
+
+
+def cmd_aufraeumen(_args):
+    """Wartet zuerst auf das Ende einer rechnenden Takt-Suite (#8184). Danach: Läufe und Arbeitsbereiche nach AUFRAEUMEN_TAGE ohne Nutzung, Caches nach CACHE_TAGE. Liegen die übrigen
+    Arbeitsbereiche zusammen über STUDIO_CI_WS_GB (Vorgabe WS_GRENZE_GB_VORGABE), gehen die am längsten ungenutzten,
+    bis die Grenze hält, nie einer aus den letzten WS_SCHONFRIST_S. Danach verwaiste Sperrdateien der Arbeitsbereiche
+    und alte Reste in CI/tmp (#6698), zuletzt alte Chrome-Kopien (#8184). Ein Fehler beim Löschen endet mit rc 1."""
+    ensure_dirs()                                   # bricht ab, wenn ci, ws oder ws-genutzt ein Link ist (#37 M2)
+    if not _takt_abwarten():
+        print("aufräumen: Die Takt-Suite rechnet noch, weiter im nächsten Lauf")
+        return 0
+    now = time.time()
+    n = 0
+    fehler: list = []
+    for p in RUNS.glob("*"):
+        if now - p.stat().st_mtime > AUFRAEUMEN_TAGE * 86400:
+            p.unlink(missing_ok=True)
+            n += 1
+    for base in (CACHE / "venv", CACHE / "node"):
+        for d in base.iterdir() if base.exists() else []:
+            if not d.is_symlink() and d.is_dir() and now - d.stat().st_mtime > CACHE_TAGE * 86400:
+                n += _cache_weg(d, fehler)
+
+    def alt(t):
+        return time.time() - t > AUFRAEUMEN_TAGE * 86400
+
+    def ausser_schonfrist(t):
+        return time.time() - t >= WS_SCHONFRIST_S
+    rest = []
+    for d in sorted(WS.iterdir()) if WS.exists() else []:
+        if not d.is_dir() or d.is_symlink():
+            continue
+        if alt(_zuletzt_genutzt(d)) and _bereich_weg(d, alt, fehler):
+            n += 1
+        else:
+            rest.append(d)
+    grenze = _ws_grenze() * 1e9
+    try:
+        groessen = {d: _belegt(d) for d in rest}
+    except OSError as e:
+        fehler.append(f"ws: Größe nicht messbar ({type(e).__name__})")
+        groessen = None
+    gesamt = sum(groessen.values()) if groessen is not None else None
+    if gesamt is not None and gesamt > grenze:
+        for d in sorted(rest, key=_zuletzt_genutzt):
+            if gesamt <= grenze:
+                break
+            if not ausser_schonfrist(_zuletzt_genutzt(d)):
+                continue                            # eben genutzt (auch nach dem Sortieren), der nächste zählt (#37 M3)
+            if _bereich_weg(d, ausser_schonfrist, fehler):
+                gesamt -= groessen[d]
+                n += 1
+    n += _sperren_putzen(alt, fehler)               # vor _marken_putzen: dort gehen die Marken ohne Arbeitsbereich
+    n += _tmp_putzen(alt, fehler)
+    _marken_putzen(fehler)
+    n += _klone_putzen(fehler)
+    print(f"aufgeräumt: {n}")
+    print(json.dumps({"ws_gb": None if gesamt is None else round(gesamt / 1e9, 2),
+                      "grenze_gb": round(grenze / 1e9, 2), "fehler": len(fehler)}))
+    for f in fehler[:50]:
+        print(f"nicht aufgeräumt: {f}", file=sys.stderr)
+    return 1 if fehler else 0
+
+
+def main(argv, from_gate=False):
+    # Das Gate zuerst: ensure_dirs() legt Ordner an und hinge selbst, wenn das Volume hängt. gate() prüft vorher
+    # (Cloud-Security M2, #4758); gate_rsync und main(…, from_gate=True) rufen ensure_dirs() danach.
+    if argv and argv[0] == "gate" and not from_gate:
+        return gate()
+    if os.environ.get("STUDIO_CI_ROLLE") == "vorlauf" and argv != ["ping"]:
+        die("Vorlauf nicht erlaubt")
+    if argv and argv[0] in ("_kurz", "_mac", "_normal") and not from_gate:
+        return gruppe_rechnen(*argv[1:], mac=argv[0] == "_mac")
+    ensure_dirs()
+    if not argv:
+        die("Befehl fehlt: run|kurz|status|log|ping|aufraeumen")
+    cmd, args = argv[0], argv[1:]
+    if cmd in ("run", "kurz", "mac-run", "mac-kurz"):
+        if mac_rolle() != cmd.startswith("mac-"):
+            die("Falscher Empfänger", RC_VORRANG)
+        cmd = cmd.split("-")[-1]
+    table = {"angebot": angebot, "kurz": lambda a: cmd_run(a, from_gate, kurz=True),
+             "run": lambda a: cmd_run(a, from_gate), "status": cmd_status, "log": cmd_log,
+             "ping": cmd_ping, "aufraeumen": cmd_aufraeumen}
+    if cmd not in table:
+        die(f"unbekannt: {cmd}")
+    return table[cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]) or 0)

@@ -1,0 +1,954 @@
+#!/usr/bin/env python3
+"""studio-test: Tests eines Repos auf studio laufen lassen statt auf arkserver. Issue #3999.
+
+    studio-test [optionen] [-- testargumente]
+    studio-test status <lauf-id>      Stand eines --detach-Laufs
+    studio-test log <lauf-id>         dessen volles Log
+    studio-test ping                  ist studio erreichbar, wie belegt
+
+Optionen:
+    --kurz          eigener Platz auf studio, höchstens 300 s und 4 Teile, kein lokaler Rückfall
+    --normal        TEST_KURZ=1 für diesen Lauf aufheben
+    --detach        nicht warten, Lauf-ID ausgeben (lange Suiten, Codex)
+    --halten S      nur mit --detach: Der Lauf endet, wenn S Sekunden lang niemand status oder log abfragt (60 bis 1800)
+    --local         gleich lokal, gedrosselt (Linux: agent-tests.slice, höchstens 3 Läufe zugleich;
+                    macOS: agentos-schwer, taskpolicy -b). Kundenbenutzer (Gruppe agentos-agents) rechnen
+                    immer so, nie auf studio (#7815)
+    --timeout S     Zeitlimit in Sekunden (Vorgabe 1800, höchstens 1800, für die Takt-Suite auf studio 2700)
+    --cmd "…"       Testbefehl für diesen Lauf statt aus der Konfiguration
+    --dir D         Unterordner für diesen Lauf (statt TEST_DIR)
+    --setup S       python|node|none für diesen Lauf (statt TEST_SETUP)
+    --teile N       Testdateien auf N parallele Prozesse verteilen (statt TEST_TEILE, 1 bis 16)
+    --prod-venv P   venv der Produktion für den Abgleich, "aus" schaltet ihn ab (statt TEST_PROD_VENV)
+    --ohne MUSTER   Datei(en) beim Aufteilen auslassen, mehrfach möglich (zu TEST_OHNE)
+    --streng        Release-Tor: Pakete genau wie in Produktion, sonst Fehler (rc 3) statt Weiterbau
+    -n, --dry-run   nur zeigen, was geschickt und ausgeführt würde
+
+Konfiguration je Repo in .devops/studio-test.conf (Zeilen KEY=Wert, alles optional):
+    TEST_DIR=backend                     Unterordner, in dem getestet wird (Vorgabe: Repo-Wurzel)
+    TEST_SETUP=python|node|none          Abhängigkeiten vorbereiten (Vorgabe: erkannt)
+    TEST_CMD=python -m pytest -q -n 8    Befehl (Vorgabe: erkannt); Testargumente hängen dahinter
+    TEST_ENV=NAME=WERT …                 Umgebung für JEDEN Lauf, auch mit --cmd (#7325); als Wert nur einfache
+                                         Zeichen und $TMPDIR; Namen auf _DIR werden als Ordner angelegt
+    TEST_KURZ=1                          Kurzlauf auf studio als Vorgabe
+    TEST_WAIT=600                        so lange auf einen freien Platz warten, sonst lokal
+    TEST_PIP=paket==1.2 …                zusätzliche Testpakete (nur Name[extra] und Version)
+    TEST_PROD_VENV=/var/www/x/venv|aus   venv der Produktion für den Abgleich (Vorgabe: erkannt)
+    TEST_TEILE=6                         Testdateien sortiert reihum auf 6 Prozesse, je eigenes TMPDIR
+    TEST_DATEIEN=tests/test_*.py         welche Dateien verteilt werden (Muster relativ zu TEST_DIR)
+    TEST_OHNE=tests/test_x.py …          diese Dateien beim Aufteilen auslassen (Muster)
+
+Abgleich mit Produktion (Python): Python-Version und Paketversionen der Produktion gehen mit, studio baut die
+Umgebung mit denselben Versionen. Quelle in dieser Reihenfolge (#4064):
+    1. TEST_PROD_VENV bzw. --prod-venv, wenn gesetzt
+    2. /var/lib/agentos/prod-pakete/<repo>.json, vom Sammler aus dem laufenden venv des Dienstes in
+       Produktion (Rechner laut kern.json), mit Rechner, Pfad und Stand
+    3. /var/www/<repo>/venv auf arkserver (Rückfall, steht so in der Ausgabe)
+Passen die Versionen nicht zum Stand, ohne Vorgabe, mit Hinweis. Mit --streng ist eine Datei aus 2., die
+älter als 48 h oder unlesbar ist, ein Fehler (rc 3).
+
+Ohne Konfiguration: requirements.txt → python -m pytest -q, package.json mit "test" → npm test --.
+Nie mitgeschickt: .git, node_modules, .venv/venv, .env*, *.key, *.pem, secrets/, alles aus .gitignore.
+"""
+import fcntl
+import fnmatch
+import grp
+import json
+import os
+import pwd
+import re
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+HOST = os.environ.get("STUDIO_TEST_HOST", "studio-ci")
+MAC_HOST = "mac-ci"
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "ControlMaster=auto",
+            "-o", "ControlPath=~/.ssh/cm-studio-test-%C", "-o", "ControlPersist=15m",
+            "-o", "ServerAliveInterval=20"]
+# node_modules, .venv und venv ohne Schrägstrich: Sie sind in worktrees oft Symlinks, und ein Muster mit "/"
+# trifft nur Ordner. Der Link ginge sonst mit und blockiert auf studio den APFS-Klon (#3999, CloudV2).
+EXCLUDES = [".git", "node_modules", ".venv", "venv", "__pycache__/", ".pytest_cache/", ".env",
+            ".env.*", "*.key", "*.pem", "*.p12", "secrets/", ".secrets/", "*.db", "*.sqlite",
+            "*.sqlite3", "dist/", "build/", ".derived-data/", "DerivedData/", ".npmrc", ".pypirc"]
+LOGDIR = Path.home() / ".cache" / "studio-test"
+PROD_PAKETE = Path(os.environ.get("STUDIO_PROD_PAKETE", "/var/lib/agentos/prod-pakete"))
+PROD_PAKETE_MAX_H = 48
+PIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,100}==[A-Za-z0-9][A-Za-z0-9.+!_-]{0,60}$")
+PYVER_RE = re.compile(r"^3\.[0-9]{1,2}$")
+DIENST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$")
+FALLBACK_RC = 75
+# Betrieb kann Läufe am Kern anhalten, etwa bei hoher Last oder während einer Release-Suite (Cloud 11acd05f,
+# 02.12.2026). Liegt die Datei vor, endet jeder Lauf sofort mit rc 75 (EX_TEMPFAIL, später erneut) und ihrem Text,
+# ohne Abgleich, ohne Rückfall auf arkserver und ohne --local. status, log und ping gehen weiter. Die Datei liegt in
+# einem für alle lesbaren Ordner; ist sie da, aber nicht lesbar, gilt der Lauf als pausiert.
+# #7815: Am Kern liegt der Ordner unter /etc/studio-test (root 0755, Dateien 0644), nicht mehr in /var/lib/agentos.
+# Den sperrt die Kern-Sperre (P62) fuer Kundenbenutzer, und die Pause galt fuer sie dadurch immer. Auch /var/lib/<neu>
+# geht nicht: kern-agenten-sperre sperrt stuendlich jeden /var/lib/*-Ordner, der keinem Paket gehoert. /etc bleibt
+# fuer alle lesbar und uebersteht einen Neustart (wie /etc/nologin).
+# #4942: Auf mac (macOS) gibt es kein /var/lib/agentos. Pause und Sperre liegen dort im Home des Benutzers, unter dem
+# die Agenten laufen (alex), damit sie ohne root gesetzt werden koennen.
+# Das Heim kommt aus der Benutzerdatenbank, nicht aus $HOME: Agenten mit eigenem HOME (etwa Gemini) und Testaufrufe
+# saehen sonst weder Pause noch Sperre noch agentos-schwer (Cloud-worker2, M1 zu #4942).
+HEIM = Path(pwd.getpwuid(os.getuid()).pw_dir)
+BETRIEB_DIR = (HEIM / "Library" / "Application Support" / "arkturian" / "studio-test"
+               if sys.platform == "darwin" else Path("/etc/studio-test"))
+PAUSE_DATEI = BETRIEB_DIR / "studio-test.pause"
+PAUSE_RC = 75
+# #4758 c (Cloud ae955d7c): studio sperren, ohne die Läufe anzuhalten. Liegt die Datei vor, gilt studio als nicht
+# erreichbar: Läufe rechnen sofort gedrosselt auf arkserver (im strengen Modus bekommt der Aufrufer rc 255),
+# `ping` endet mit rc 255, also rechnet auch die Release-Suite (suite.yml) auf dem Runner. status und log gehen weiter.
+SPERR_DATEI = BETRIEB_DIR / "studio-gesperrt"
+SPERR_RC = 255
+# #7815 (Cloud-Operator, Kern-Sperre P62): Kundenbenutzer rechnen nie auf studio. studio ist ein fremder Knoten mit
+# geteilten Caches, Kundencode gehoert nicht dorthin. Wer in dieser Gruppe ist, rechnet immer lokal am Kern.
+KUNDEN_GRUPPE = "agentos-agents"
+# #6012 (#6001): Als root liefe die Testsuite als root. Ein `rm -f /dev/null` in einem Test löscht dann das Gerät am Kern
+# (10.12.2026, zweimal). studio-test bricht deshalb als root ab, bevor irgendetwas läuft, auf jedem Weg.
+ROOT_RC = 1
+# #4942: Rueckfall auf mac. Ein schwerer Job zugleich (agentos-schwer, #3924); ist die Sperre nach LOKAL_WARTEN_MIN
+# noch belegt, startet nichts und der Aufrufer bekommt 75 (spaeter erneut).
+SCHWER = Path(os.environ.get("STUDIO_TEST_SCHWER", str(HEIM / ".local" / "bin" / "agentos-schwer")))
+KILL_NACH_S = 60          # #6575: nach dem Zeitlimit so viele Sekunden bis KILL (timeout -k)
+LOKAL_WARTEN_MIN = 30
+# #6589: Am Kern (Linux, Rueckfall und --local) hoechstens PLAETZE_KERN Laeufe zugleich. Die Slice drosselt nur CPU, IO
+# laesst sich dort nicht begrenzen; am 14.12. hielten 26 gleichzeitige pytest die Platte bei io some 97 %. Je Platz eine
+# Sperrdatei mit flock, die der Kernel beim Ende des letzten Prozesses freigibt.
+PLATZ_DIR = Path(os.environ.get("STUDIO_TEST_PLATZ_DIR", "/run/lock/studio-test"))
+PLAETZE_KERN = 3
+PLATZ_TAKT_S = 2
+
+
+def say(msg):
+    sys.stderr.write(f"studio-test: {msg}\n")
+    sys.stderr.flush()
+
+
+def ssh(args, host=HOST, **kw):
+    return subprocess.run(["ssh"] + SSH_OPTS + [host] + args, **kw)
+
+
+def repo_root():
+    try:
+        return Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True,
+                                            stderr=subprocess.DEVNULL).strip())
+    except subprocess.CalledProcessError:
+        sys.exit("studio-test: kein Git-Repo")
+
+
+def agent_name():
+    for k in ("CLOUD_SESSION_NAME", "AGENT_NAME"):
+        if os.environ.get(k):
+            return os.environ[k]
+    if os.environ.get("TMUX"):
+        try:
+            return subprocess.check_output(["tmux", "display-message", "-p", "#S"], text=True).strip()
+        except Exception:
+            pass
+    return os.environ.get("USER", "agent")
+
+
+def slug(s):
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", s).strip("-.")[:60] or "x"
+
+
+UMGEBUNG_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
+UMGEBUNG_WERT = re.compile(r"^(?:[A-Za-z0-9_./:+,@%=-]|\$TMPDIR)*$")
+
+
+def umgebung_lesen(text: str):
+    """TEST_ENV (#7325): `NAME=WERT ...`, als Wert nur einfache Zeichen und `$TMPDIR`. Ungültiges bricht ab,
+    denn ein still verworfener Eintrag (etwa CLOUD_API_DATA_DIR) ließe Tests gegen echte Daten laufen."""
+    paare = []
+    for teil in text.split():
+        name, gleich, wert = teil.partition("=")
+        if not gleich or not UMGEBUNG_NAME.match(name) or not UMGEBUNG_WERT.match(wert):
+            sys.exit(f"studio-test: TEST_ENV ungültig bei {name or teil!r} (NAME=WERT, als Wert nur einfache Zeichen und $TMPDIR)")
+        paare.append((name, wert))
+    return paare
+
+
+def mit_umgebung(paare, cmd):
+    """Setzt TEST_ENV vor dem Befehl, auf jedem Rechenort und auch bei --cmd (#7325). Ordner (Name endet auf _DIR)
+    werden angelegt. Nutzt ein Wert $TMPDIR, bricht der Lauf ohne TMPDIR ab, statt auf /… zu zeigen."""
+    if not paare:
+        return cmd
+    zeilen = ["set -e"]
+    if any("$TMPDIR" in w for _n, w in paare):
+        zeilen.append(': "${TMPDIR:?studio-test: TMPDIR fehlt, TEST_ENV braucht es}"')
+    for name, wert in paare:
+        zeilen.append(f'export {name}="{wert}"')
+        if name.endswith("_DIR"):
+            zeilen.append(f'mkdir -p "${name}"')
+    zeilen.append('exec "$@"')
+    return ["sh", "-c", "; ".join(zeilen), "studio-test-umgebung"] + cmd
+
+
+def load_conf(root: Path, over=None):
+    conf = {}
+    p = root / ".devops" / "studio-test.conf"
+    if p.is_file():
+        for line in p.read_text().splitlines():
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                conf[k.strip()] = v.strip()
+    conf.update({k: v for k, v in (over or {}).items() if v and not k.startswith("_")})
+    sub = conf.get("TEST_DIR", ".")
+    wd = root / sub
+    setup = conf.get("TEST_SETUP")
+    cmd = conf.get("TEST_CMD")
+    if not setup:
+        if (wd / "requirements.txt").is_file():
+            setup = "python"
+        elif (wd / "package.json").is_file():
+            setup = "node"
+        else:
+            setup = "none"
+    if not cmd:
+        if setup == "python":
+            cmd = "python -m pytest -q"
+        elif setup == "node":
+            scripts = json.loads((wd / "package.json").read_text()).get("scripts", {})
+            if "test" not in scripts:
+                sys.exit("studio-test: package.json hat kein \"test\"-Skript, TEST_CMD setzen")
+            cmd = "npm test --"
+        else:
+            sys.exit("studio-test: Testbefehl unbekannt, .devops/studio-test.conf mit TEST_CMD anlegen")
+    cmd_liste = mit_umgebung(umgebung_lesen(conf.get("TEST_ENV", "")), shlex.split(cmd))
+    teile = int(conf.get("TEST_TEILE", "1") or 1)
+    if not 1 <= teile <= 16:
+        sys.exit("studio-test: TEST_TEILE muss 1 bis 16 sein")
+    return {"sub": sub, "setup": setup, "cmd": cmd_liste, "wait": int(conf.get("TEST_WAIT", "600")),
+            "prod_venv": conf.get("TEST_PROD_VENV", ""), "teile": teile,
+            "kurz": conf.get("TEST_KURZ") == "1",
+            "streng": conf.get("TEST_STRENG", "") == "1",
+            "ohne": conf.get("TEST_OHNE", "").split() + list((over or {}).get("_ohne", [])),
+            "dateien": conf.get("TEST_DATEIEN", "tests/test_*.py").split()}
+
+
+def split_files(wd: Path, muster, teile, ohne=()):
+    """Wie studio-ci: Dateien sortiert, ohne die Ausnahmen, reihum auf die Teile."""
+    files = sorted({str(f.relative_to(wd)) for m in muster for f in wd.glob(m) if f.is_file()})
+    files = [f for f in files if not any(fnmatch.fnmatch(f, o) for o in ohne)]
+    if not files:
+        sys.exit(f"studio-test: TEST_DATEIEN: keine Datei für {' '.join(muster)}")
+    return [files[k::teile] for k in range(teile) if files[k::teile]]
+
+
+def repo_name(root: Path) -> str:
+    try:
+        url = subprocess.check_output(["git", "-C", str(root), "remote", "get-url", "origin"], text=True,
+                                      stderr=subprocess.DEVNULL).strip()
+        name = re.sub(r"\.git$", "", url.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1])
+        if name:
+            return name
+    except subprocess.CalledProcessError:
+        pass
+    return root.name
+
+
+def prod_venv(root: Path, conf) -> Path:
+    want = conf.get("prod_venv", "")
+    if want == "aus":
+        return None
+    cands = [Path(want)] if want else [Path(f"/var/www/{n}/{v}") for n in (repo_name(root), f"{repo_name(root)}.arkturian.com")
+                                       for v in ("venv", ".venv")]
+    for c in cands:
+        if (c / "bin" / "python").exists():
+            return c
+    return None
+
+
+class ProdPaketeFehler(Exception):
+    pass
+
+
+def prod_pakete(name: str):
+    """Paketstände des Dienstes aus Produktion (#4064), vom Sammler unter PROD_PAKETE/<repo>.json abgelegt.
+    None, wenn es keine Datei gibt. ProdPaketeFehler, wenn sie unlesbar, unvollständig oder zu alt ist."""
+    if not DIENST_RE.match(name):
+        return None
+    f = PROD_PAKETE / f"{name}.json"
+    if not f.exists():
+        return None
+    try:
+        data = json.loads(f.read_text())
+        quelle = data.get("quelle") or {}
+        py = str(data["python"]).strip()
+        pakete = [str(x).strip() for x in data["pakete"]]
+        stand = str(data["stand"])
+    except Exception as e:
+        raise ProdPaketeFehler(f"{f} unlesbar ({type(e).__name__})")
+    if not PYVER_RE.match(py):
+        raise ProdPaketeFehler(f"{f}: Python {py!r} ungültig")
+    falsch = [x for x in pakete if not PIN_RE.match(x)]
+    if falsch or not pakete:
+        raise ProdPaketeFehler(f"{f}: {len(falsch)} ungültige Paketzeilen" if falsch else f"{f}: keine Pakete")
+    try:
+        t = datetime.fromisoformat(stand.replace("Z", "+00:00"))
+        if t.tzinfo is None:
+            raise ValueError
+        t = t.timestamp()
+    except ValueError:
+        raise ProdPaketeFehler(f"{f}: Stand {stand!r} ungültig (ISO mit Zeitzone)")
+    alter_h = (time.time() - t) / 3600
+    if alter_h > PROD_PAKETE_MAX_H or alter_h < -1:
+        raise ProdPaketeFehler(f"{f}: Stand {stand} ist {alter_h:.0f} h alt (höchstens {PROD_PAKETE_MAX_H} h)")
+    host = re.sub(r"[^A-Za-z0-9._-]", "", str(quelle.get("host", "?")))[:60] or "?"
+    venv = re.sub(r"[^A-Za-z0-9._/-]", "", str(quelle.get("venv", "?")))[:200] or "?"
+    abw = []
+    for a in data.get("abweichung") or []:
+        if isinstance(a, dict):
+            h = re.sub(r"[^A-Za-z0-9._-]", "", str(a.get("host", "?")))[:60]
+            anders = [x for x in (a.get("anders") or []) if isinstance(x, str) and PIN_RE.match(x)]
+            abw.append(f"{h}: {' '.join(anders[:12])}{' …' if len(anders) > 12 else ''}")
+    return {"python": py, "pakete": sorted(set(pakete), key=str.lower), "abweichung": abw,
+            "quelle": f"{host}:{venv}, Stand {stand}"}
+
+
+def abgleich_dir(root: Path, ws: str, conf) -> Path:
+    """Erzeugt ~/.cache/studio-test/abgleich/<ws>/.studio-test mit python und constraints.txt."""
+    d = LOGDIR / "abgleich" / ws / ".studio-test"
+    d.mkdir(parents=True, exist_ok=True)
+    for f in ("python", "constraints.txt"):
+        (d / f).write_text("")
+    (d / "ohne").write_text("\n".join(conf.get("ohne", [])) + "\n")
+    streng = d / "streng"
+    if conf.get("streng"):
+        streng.write_text("1")
+    else:
+        streng.unlink(missing_ok=True)
+    # Versionierte Dateien (NUL-getrennt): studio-ci baut daraus einen Git-Index ohne Verlauf, damit
+    # Tests mit `git ls-files` laufen. .git selbst geht nie mit.
+    try:
+        tracked = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, timeout=30).stdout
+    except Exception:
+        tracked = b""
+    (d / "tracked").write_bytes(tracked)
+    if conf["setup"] != "python":
+        return d
+    if not conf.get("prod_venv"):  # ausdrücklich gesetzt (Pfad oder "aus") geht vor
+        try:
+            pp = prod_pakete(repo_name(root))
+        except ProdPaketeFehler as e:
+            if conf.get("streng"):
+                say(f"Paketstände aus Produktion: {e}, streng: Abbruch, rc=3")
+                sys.exit(3)
+            say(f"Paketstände aus Produktion: {e}, Rückfall arkserver-venv")
+            pp = None
+            conf["pp_grund"] = "Datei unbrauchbar"
+        if pp:
+            (d / "python").write_text(pp["python"] + "\n")
+            (d / "constraints.txt").write_text("\n".join(pp["pakete"]) + "\n")
+            conf["abgleich"] = f"{pp['quelle']} (Python {pp['python']}, {len(pp['pakete'])} Pakete)"
+            for a in pp["abweichung"]:
+                say(f"Produktion abweichend auf {a}")
+            return d
+    v = prod_venv(root, conf)
+    if not v:
+        return d
+    py = str(v / "bin" / "python")
+    code = ("import sys, importlib.metadata as m\n"
+            "print('%d.%d' % sys.version_info[:2])\n"
+            "seen = set()\n"
+            "for x in m.distributions():\n"
+            "    n = (x.metadata.get('Name') or '').strip()\n"
+            "    if n and n.lower() not in seen:\n"
+            "        seen.add(n.lower()); print(f'{n}=={x.version}')\n")
+    try:
+        out = subprocess.run([py, "-I", "-c", code], capture_output=True, text=True, timeout=30).stdout.splitlines()
+    except Exception:
+        return d
+    if out:
+        (d / "python").write_text(out[0].strip() + "\n")
+        (d / "constraints.txt").write_text("\n".join(sorted(out[1:], key=str.lower)) + "\n")
+        rueck = "" if conf.get("prod_venv") else \
+            f", Rückfall arkserver-venv, {conf.get('pp_grund') or 'keine Datei in ' + str(PROD_PAKETE)}"
+        conf["abgleich"] = f"arkserver:{v} (Python {out[0].strip()}, {len(out) - 1} Pakete{rueck})"
+    return d
+
+
+# Datenbank-Muster schließen lokale Daten aus. Versionierte Dateien dieser Art sind Testdaten (Fixtures)
+# und gehen mit; sie liegen ohnehin im Repo. Schlüssel, .env und secrets/ bleiben immer draußen.
+DATA_PATTERNS = (".db", ".sqlite", ".sqlite3")
+
+
+def tracked_data_includes(root: Path):
+    try:
+        out = subprocess.run(["git", "-C", str(root), "ls-files", "-z"], capture_output=True, timeout=30).stdout
+    except Exception:
+        return []
+    inc = []
+    for raw in out.split(b"\0"):
+        rel = raw.decode("utf-8", "surrogateescape")
+        if rel.endswith(DATA_PATTERNS) and not re.search(r"[\[\]*?\\]", rel) and (root / rel).is_file():
+            inc.append(f"--include=/{rel}")
+    return inc
+
+
+def sync(root: Path, ws: str, dry, extra_src: Path = None, host=HOST):
+    args = ["rsync", "-az", "--delete", "--max-size=50m"] + tracked_data_includes(root) + ["--filter=:- .gitignore"]
+    args += [f"--exclude={e}" for e in EXCLUDES]
+    args += ["-e", "ssh " + " ".join(shlex.quote(o) for o in SSH_OPTS)]
+    if dry:
+        args += ["--dry-run", "-v"]  # kein --itemize-changes: das Gate lässt --log-format nicht durch
+    args += [f"{root}/"] + ([str(extra_src)] if extra_src else []) + [f"{host}:ws/{ws}/"]
+    t0 = time.time()
+    rc = subprocess.run(args).returncode
+    return rc, time.time() - t0
+
+
+def mac_nutzen(conf):
+    """Erst nach Einrichtung der zusätzlichen Gegenstelle am Kern, nie in der Pipeline."""
+    return (sys.platform == "linux" and os.environ.get("STUDIO_TEST_MAC") == "1"
+            and not conf.get("streng") and "STUDIO_TEST_HOST" not in os.environ)
+
+
+def angebot(host, art):
+    """Einzelne Antwort vor dem Abgleich. Ein unbekannter Empfänger sagt keinen Platz zu."""
+    try:
+        r = ssh(["studio-ci", "angebot", art], host=host, capture_output=True, text=True, timeout=10)
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode == 255:
+        return "nicht-erreichbar"
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def rechenort(kurz, detach):
+    """Erst vor dem Start ausweichen. Nur der normale Vordergrundlauf darf am Kern rechnen."""
+    art = "kurz" if kurz else "run"
+    if angebot(HOST, art) not in ("studio-belegt", "nicht-erreichbar"):
+        return HOST
+    if angebot(MAC_HOST, art) == "mac-frei":
+        return MAC_HOST
+    return HOST if kurz or detach else None
+
+
+def fallback(root: Path, conf, extra, timeout, rc, grund):
+    """Rückfall auf arkserver. Im strengen Modus nicht: Die lokale Umgebung ist nicht die geprüfte, der
+    Aufrufer (Pipeline) bekommt rc 255 bzw. 75 und rechnet selbst mit seiner eigenen Umgebung."""
+    if conf.get("streng") or conf.get("kurz"):
+        say(f"{grund}, streng: kein Rückfall, rc={rc}")
+        return rc
+    say(f"{grund}, Rückfall {lokal_ort()}")
+    return run_local(root, conf, extra, timeout)
+
+
+def lokal_ort():
+    """Wo der Rueckfall rechnet: arkserver (Linux, wie bisher) oder lokal auf diesem Mac."""
+    if sys.platform == "darwin":
+        return f"lokal ({socket.gethostname().split('.')[0]})"
+    return "auf arkserver"
+
+
+def lokale_umgebung(wd: Path, conf, basis):
+    """Umgebung fuer den lokalen Lauf: venv bzw. node_modules/.bin des Repos vorn im PATH."""
+    env = dict(basis)
+    if conf["setup"] == "python":
+        for v in (".venv", "venv"):
+            if (wd / v / "bin" / "python").exists():
+                env["PATH"] = f"{wd / v / 'bin'}:" + env["PATH"]
+                env["VIRTUAL_ENV"] = str(wd / v)
+                break
+    elif conf["setup"] == "node":
+        env["PATH"] = f"{wd / 'node_modules' / '.bin'}:" + env["PATH"]
+    if conf["setup"] == "python" and not shutil.which("python", path=env["PATH"]):
+        # #7325: Am Kern gibt es ohne venv nur python3. Ein TEST_CMD mit `exec python` (cloud-api) scheiterte dann,
+        # und wer auf --cmd auswich, verlor dessen Umgebung. Ein Verweis python -> python3 vorn im PATH hilft beidem.
+        p3 = shutil.which("python3", path=env["PATH"])
+        if p3:
+            shim = Path.home() / ".cache" / "studio-test" / "python-shim"
+            shim.mkdir(parents=True, exist_ok=True)
+            link = shim / "python"
+            if not link.is_symlink() or os.readlink(link) != p3:
+                neu = shim / f".python.{os.getpid()}"
+                os.symlink(p3, neu)
+                os.replace(neu, link)
+            env["PATH"] = f"{shim}:" + env["PATH"]
+    return env
+
+
+def python3_falls_noetig(full, cmd, env):
+    """Ohne venv heisst der Interpreter auf arkserver und mac oft nur python3."""
+    i = full.index(cmd[0], len(full) - len(cmd))
+    if full[i] == "python" and not shutil.which("python", path=env["PATH"]):
+        full[i] = "python3"
+    return full
+
+
+def run_local_mac(root: Path, conf, extra, timeout):
+    """Rueckfall auf mac (#4942): kein systemd, kein ionice. agentos-schwer laesst hoechstens einen schweren Job
+    zugleich laufen (#3924), nice und taskpolicy -b (Hintergrund-QoS) drosseln CPU und I/O. Ohne Aufteilen in Teile,
+    damit der Rueckfall den 16-GB-Rechner nicht mit mehreren Prozessen fuellt."""
+    wd = root / conf["sub"]
+    cmd = conf["cmd"] + extra
+    env = lokale_umgebung(wd, conf, os.environ)
+    if SCHWER.is_file() and os.access(SCHWER, os.X_OK):
+        pre = [str(SCHWER), "--name", f"studio-test:{repo_name(root)}", "--warten", str(LOKAL_WARTEN_MIN), "--"]
+    else:
+        say(f"{SCHWER} fehlt, nur nice und taskpolicy -b")
+        pre = []
+    # timeout gibt es auf mac nur ueber Homebrew; in einer ssh-Sitzung ohne /opt/homebrew/bin im PATH fehlt es (N1).
+    tbin = shutil.which("timeout", path=env["PATH"] + ":/opt/homebrew/bin") or shutil.which(
+        "gtimeout", path=env["PATH"] + ":/opt/homebrew/bin")
+    # #6575: -k 60, damit ein pytest, der TERM ignoriert, nach dem Zeitlimit hart endet. Ohne -k hielt ein haengender
+    # Lauf am 14.12. die Sperre agentos-schwer 47 min unter `timeout 1800`, und die Abnahme von R97.310 startete nicht.
+    begrenzung = [tbin, "-k", str(KILL_NACH_S), str(timeout)] if tbin else []
+    if not tbin:
+        say("timeout nicht gefunden, das Zeitlimit setzt studio-test selbst (Prozessgruppe)")
+    full = python3_falls_noetig(pre + ["nice", "-n", "15", "taskpolicy", "-b"] + begrenzung + cmd, cmd, env)
+    if conf["teile"] > 1:
+        say(f"lokal ohne Aufteilen (statt {conf['teile']} Teile)")
+    say(f"läuft {lokal_ort()}, gedrosselt ({'agentos-schwer, ' if pre else ''}nice, taskpolicy -b): {' '.join(cmd)}")
+    # Eigenes TMPDIR je Lauf wie auf studio: Agenten-Panes haben oft keins, und TEST_CMD mancher Repos baut darauf
+    # (cloud-api: "$TMPDIR/daten"). Nach dem Lauf weg, damit /tmp auf mac nicht vollläuft.
+    # mkdtemp + rmtree statt TemporaryDirectory mit dem Schalter fuer Aufraeumfehler: den gibt es erst ab Python 3.10, auf mac
+    # laeuft ohne pyenv /usr/bin/python3 3.9 (ssh, launchd; Cloud-worker2, R1 zu #4942).
+    tmp = tempfile.mkdtemp(prefix="studio-test-lokal-")
+    try:
+        if tbin:
+            rc = subprocess.run(full, cwd=wd, env=mit_datenordner({**env, "TMPDIR": tmp}, tmp)).returncode
+        else:
+            # Ohne timeout-Programm laeuft die Wartezeit von agentos-schwer mit; die Grenze ist dann Testlimit plus
+            # hoechste Wartezeit, sonst kaeme rc 124 statt 75 (N3).
+            grenze = timeout + (LOKAL_WARTEN_MIN * 60 if pre else 0)
+            p = subprocess.Popen(full, cwd=wd, env=mit_datenordner({**env, "TMPDIR": tmp}, tmp), start_new_session=True)
+            try:
+                rc = p.wait(timeout=grenze)
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, 15)
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(p.pid, 9)
+                    p.wait()
+                say(f"Zeitlimit {grenze} s überschritten, abgebrochen")
+                rc = 124
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if pre and rc == 75:
+        say(f"agentos-schwer: Sperre nach {LOKAL_WARTEN_MIN} min noch belegt, nichts gestartet (rc 75, später erneut)")
+    return rc
+
+
+def platz_oeffnen(k):
+    """Sperrdatei fuer Platz k nur lesend oeffnen (flock braucht kein Schreibrecht), angelegt fuer alle lesbar."""
+    pfad = PLATZ_DIR / f"platz-{k}"
+    fd = os.open(pfad, os.O_RDONLY | os.O_CREAT, 0o644)
+    if os.fstat(fd).st_uid == os.getuid():
+        os.fchmod(fd, 0o644)  # gegen eine enge umask, sonst saehen andere Benutzer den Platz nicht
+    return fd
+
+
+def platz_nehmen(warten_s, takt_s=None):
+    """#6589: einen der PLAETZE_KERN Plaetze belegen. Liefert den Dateideskriptor, oder None, wenn nach warten_s noch
+    alle belegt sind. Der Deskriptor ist vererbbar und geht an den Testprozess mit: Der Platz bleibt belegt, bis der
+    Test wirklich endet, auch wenn studio-test vorher stirbt. flock wartet nicht auf eine von mehreren Dateien, deshalb
+    prueft der Lauf im Takt erneut."""
+    takt_s = PLATZ_TAKT_S if takt_s is None else takt_s
+    PLATZ_DIR.mkdir(parents=True, exist_ok=True)
+    if PLATZ_DIR.stat().st_uid == os.getuid():
+        PLATZ_DIR.chmod(0o1777)  # mehrere Benutzer teilen die Plaetze; sticky wie /run/lock selbst
+    ende = time.monotonic() + warten_s
+    gemeldet = False
+    while True:
+        for k in range(1, PLAETZE_KERN + 1):
+            fd = platz_oeffnen(k)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                continue
+            os.set_inheritable(fd, True)
+            if gemeldet:
+                say(f"Platz {k} frei, Lauf beginnt")
+            return fd
+        if time.monotonic() >= ende:
+            return None
+        if not gemeldet:
+            say(f"alle {PLAETZE_KERN} Plätze am Kern belegt, warte höchstens {warten_s / 60:.0f} min")
+            gemeldet = True
+        time.sleep(takt_s)
+
+
+def run_local(root: Path, conf, extra, timeout):
+    if sys.platform == "darwin":
+        return run_local_mac(root, conf, extra, timeout)
+    try:
+        platz = platz_nehmen(LOKAL_WARTEN_MIN * 60)
+    except OSError as e:
+        # Ohne Platzverwaltung liefe der Lauf ungebremst; das soll niemand still bekommen.
+        say(f"Plätze am Kern nicht lesbar ({PLATZ_DIR}: {e}), nichts gestartet")
+        return FALLBACK_RC
+    if platz is None:
+        say(f"nach {LOKAL_WARTEN_MIN} min noch alle {PLAETZE_KERN} Plätze am Kern belegt, nichts gestartet "
+            f"(rc {FALLBACK_RC}, später erneut). Lange Suiten mit --detach auf studio.")
+        return FALLBACK_RC
+    try:
+        return _run_local_linux(root, conf, extra, timeout, platz)
+    finally:
+        os.close(platz)
+
+
+# #7325 (Cloud f9241c5e): Lokale Laeufe am Kern sehen die echten Datenordner der Dienste nicht, unabhaengig von Zweig,
+# Befehl und Sprache. Zweimal am 17.12. trafen Tests mit --cmd (alter Zweig ohne TEST_ENV) das Register der cloud-api.
+SCHUTZ_WURZELN = ("/var/lib", "/srv", "/mnt")
+SCHUTZ_EXTRA = ("~/.cloud-api-bots",)
+SCHUTZ_RC = 97
+_SCHUTZ_SKRIPT = (
+    'u=$1; g=$2; shift 2; '
+    'while [ "$1" != -- ]; do mount -t tmpfs -o size=4k,mode=0555 studio-test-schutz "$1" || exit ' + str(SCHUTZ_RC)
+    + '; shift; done; shift; '
+    # Zweiter Namensraum: die Einhaengungen von oben sind dort gesperrt (nicht aushaengbar), der Lauf hat wieder die
+    # Kennung des Aufrufers.
+    'exec unshare --user --map-user="$u" --map-group="$g" --mount -- "$@"')
+
+
+# #8274: Lokale Laeufe sehen nur ihre eigenen Prozesse. Am 23.12.2026 beendete ein Test am Kern mit der echten
+# Prozessliste den tmux-Server aller Agenten und die aelteren Dienste von alex. Das hier ist Prozess 1 des Laufs: startet
+# den Befehl, raeumt verwaiste Kinder weg (sonst gelten sie Tests als lebend) und gibt dessen Exit weiter.
+_ERSTER_PROZESS = (
+    'import os, signal, sys\n'
+    'kind = os.fork()\n'
+    'if kind == 0:\n'
+    '    for s in (signal.SIGPIPE, signal.SIGXFSZ):\n'
+    '        signal.signal(s, signal.SIG_DFL)\n'           # Python ignoriert sie, das erbte sonst der Befehl
+    '    try:\n'
+    '        os.execvp(sys.argv[1], sys.argv[1:])\n'
+    '    except OSError as fehler:\n'
+    '        print(f"studio-test: {sys.argv[1]}: {fehler.strerror}", file=sys.stderr, flush=True)\n'
+    '        os._exit(127)\n'
+    'while True:\n'
+    '    pid, status = os.wait()\n'
+    '    if pid == kind:\n'
+    '        rc = os.waitstatus_to_exitcode(status)\n'
+    '        os._exit(rc if rc >= 0 else 128 - rc)\n')
+
+
+def schutz_ordner(root: Path, wurzeln=None, extra=None, arbeitsordner=None):
+    """Datenordner, die dieser Lauf beschreiben koennte: jedes Verzeichnis direkt unter den Wurzeln, in das der Aufrufer
+    schreiben darf, dazu die Agenten-Homes. Ohne Verweise; ohne den Ordner, in dem das Repo selbst liegt."""
+    wurzeln = SCHUTZ_WURZELN if wurzeln is None else wurzeln
+    extra = SCHUTZ_EXTRA if extra is None else extra
+    kandidaten = []
+    for w in wurzeln:
+        try:
+            kinder = sorted(Path(w).iterdir())
+        except OSError:
+            continue
+        kandidaten += kinder
+    kandidaten += [Path(os.path.expanduser(e)) for e in extra]
+    # Sichtbar bleiben muss, was der Lauf selbst braucht: das Repo und die Ziele seiner Verweise auf venv und
+    # node_modules (in Worktrees oft Symlinks, etwa ins Agenten-Home; sonst faellt Python auf das System zurueck).
+    sichtbar = [("Repo", root.resolve())]
+    for sub in {root, arbeitsordner or root}:
+        for v in (".venv", "venv", "node_modules"):
+            try:
+                if (sub / v).exists():
+                    sichtbar.append((v, (sub / v).resolve()))
+            except OSError:
+                pass
+    aus = []
+    for p in kandidaten:
+        try:
+            if p.is_symlink() or not p.is_dir() or not os.access(p, os.W_OK):
+                continue
+            pr = p.resolve()
+        except OSError:
+            continue
+        grund = next((was for was, s in sichtbar if s == pr or pr in s.parents), None)
+        if grund:
+            say(f"Datenordner {p} bleibt sichtbar, {grund} liegt darin")
+            continue
+        aus.append(p)
+    return aus
+
+
+def abschotten(cmd, ordner):
+    """cmd in eigenem Benutzer-, Einhaenge- und Prozess-Namensraum: jeder Ordner aus `ordner` ist dort ein leeres, nur
+    lesbares tmpfs, und es gibt nur die Prozesse des Laufs (#8274). Ohne root (unshare). Scheitert das Einhaengen, endet
+    der Lauf mit SCHUTZ_RC, bevor cmd startet. Stirbt unshare, endet der ganze Lauf (--kill-child)."""
+    return (["unshare", "--user", "--map-root-user", "--mount", "--propagation", "private",
+             "--pid", "--fork", "--kill-child", "--mount-proc", "--",
+             "sh", "-c", _SCHUTZ_SKRIPT, "studio-test-schutz", str(os.getuid()), str(os.getgid())]
+            + [str(o) for o in ordner] + ["--", sys.executable, "-I", "-S", "-c", _ERSTER_PROZESS] + list(cmd))
+
+
+def mit_datenordner(env, tmp: str):
+    """CLOUD_API_DATA_DIR auf einen leeren Ordner des Laufs, wenn nicht gesetzt (auch ohne TEST_ENV im Zweig)."""
+    if env.get("CLOUD_API_DATA_DIR"):
+        return env
+    d = Path(tmp) / "daten"
+    d.mkdir(exist_ok=True)
+    return {**env, "CLOUD_API_DATA_DIR": str(d)}
+
+
+def _run_local_linux(root: Path, conf, extra, timeout, platz):
+    wd = root / conf["sub"]
+    cmd = conf["cmd"] + extra
+    say(f"läuft auf arkserver, gedrosselt (agent-tests.slice): {' '.join(cmd)}")
+    base = ["systemd-run", "--user", "--scope", "--quiet", "--slice=agent-tests.slice",
+            "-p", "CPUQuota=400%", "-p", "MemoryMax=6G"]
+    penv = dict(os.environ)
+    # Agenten-Panes haben oft kein XDG_RUNTIME_DIR; ohne findet systemd-run --user den Manager nicht.
+    penv.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    probe = subprocess.run(base + ["true"], capture_output=True, env=penv)
+    pre = base if probe.returncode == 0 else []
+    if not pre:
+        say("systemd-run --user nicht verfügbar, nur nice/ionice")
+    # #6589: -k wie auf mac (#6575), damit ein Lauf, der TERM ignoriert, seinen Platz nicht dauerhaft haelt.
+    innen = ["nice", "-n", "15", "ionice", "-c3", "timeout", "-k", str(KILL_NACH_S), str(timeout)] + cmd
+    env = lokale_umgebung(wd, conf, penv)
+    innen = python3_falls_noetig(innen, cmd, env)
+    if conf["setup"] == "python" and not env.get("VIRTUAL_ENV"):
+        # AuthAPI 6f9dfc78: Ohne venv im Repo rechnet der Rueckfall mit dem System-Python, die Pakete der Produktion
+        # fehlen dann (ModuleNotFoundError erst beim Import). Das soll vorne stehen, nicht erst in acht Teilen.
+        say("kein venv im Repo (.venv/venv): lokal mit dem System-Python, Pakete wie in Produktion gibt es hier nicht")
+    ordner = schutz_ordner(root, arbeitsordner=wd)
+    if subprocess.run(abschotten(["true"], ordner), capture_output=True).returncode != 0:
+        say("Datenordner und Prozesse lassen sich nicht abschotten (unshare), Lauf nicht gestartet (#7325, #8274)")
+        return SCHUTZ_RC
+    say(f"{len(ordner)} Datenordner verdeckt (#7325), nur eigene Prozesse sichtbar (#8274)")
+    full = pre + abschotten(innen, ordner)
+    if conf["teile"] <= 1:
+        # Eigenes TMPDIR je Lauf wie unter macOS und im aufgeteilten Zweig (#5396): Agenten-Panes haben oft keins,
+        # und TEST_CMD mancher Repos baut darauf (cloud-api: "$TMPDIR/daten", sonst "/daten"). Danach wieder weg.
+        with tempfile.TemporaryDirectory(prefix="studio-test-lokal-") as tmp:
+            return subprocess.run(full, cwd=wd, env=mit_datenordner({**env, "TMPDIR": tmp}, tmp),
+                                  pass_fds=(platz,)).returncode
+    # Aufgeteilt: je Teil ein Prozess mit eigenem TMPDIR, die Drosselung gilt für alle zusammen nicht,
+    # deshalb je Teil ein eigener Scope mit anteiliger Quote.
+    parts = split_files(wd, conf["dateien"], conf["teile"], conf["ohne"])
+    quota = max(100, 400 // len(parts))
+    if pre:
+        full = [x if x != "CPUQuota=400%" else f"CPUQuota={quota}%" for x in full]
+    t0 = time.time()
+    procs = []
+    with tempfile.TemporaryDirectory(prefix="studio-test-teile-") as tmp:
+        for k, files in enumerate(parts, 1):
+            td = Path(tmp) / f"teil{k}"
+            td.mkdir()
+            logp = td.with_suffix(".log")
+            procs.append((k, subprocess.Popen(full + files, cwd=wd,
+                                              env=mit_datenordner({**env, "TMPDIR": str(td), "STUDIO_TEIL": str(k)}, str(td)),
+                                              stdout=open(logp, "wb"), stderr=subprocess.STDOUT, pass_fds=(platz,)),
+                          logp, len(files)))
+        say(f"{len(parts)} Teile gestartet")
+        rcs = []
+        for k, p, logp, n in procs:
+            rc = p.wait()
+            rcs.append(rc)
+            text = logp.read_text(errors="replace").splitlines()
+            say(f"Teil {k}/{len(parts)} rc={rc} nach {time.time() - t0:.0f} s ({n} Dateien)")
+            for x in [x for x in text if x.startswith(("FAILED", "ERROR"))][:50] + text[-1:]:
+                print(f"  [{k}] {x}")
+    bad = [rc for rc in rcs if rc != 0]
+    return bad[0] if bad else 0
+
+
+def pausiert():
+    """Grund der Pause aus PAUSE_DATEI, oder None, wenn keine Pause gilt."""
+    try:
+        grund = PAUSE_DATEI.read_text(encoding="utf-8", errors="replace").strip()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f"Pausendatei {PAUSE_DATEI} nicht lesbar ({type(e).__name__})"
+    return " ".join(grund.split())[:300] or "ohne Angabe"
+
+
+def gesperrt():
+    """Grund der studio-Sperre aus SPERR_DATEI, oder None. Nicht lesbar gilt als gesperrt."""
+    try:
+        grund = SPERR_DATEI.read_text(encoding="utf-8", errors="replace").strip()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f"Sperrdatei {SPERR_DATEI} nicht lesbar ({type(e).__name__})"
+    return " ".join(grund.split())[:300] or "ohne Angabe"
+
+
+def kundenbenutzer():
+    """True, wenn der Aufrufer (primaer oder zusaetzlich) in KUNDEN_GRUPPE ist. Nur unter Linux, wo es sie gibt."""
+    if sys.platform != "linux":
+        return False
+    try:
+        gid = grp.getgrnam(KUNDEN_GRUPPE).gr_gid
+    except KeyError:
+        return False
+    return gid == os.getgid() or gid in os.getgroups()
+
+
+KUNDE_ZEILE = f"Kundenbenutzer (Gruppe {KUNDEN_GRUPPE}): rechnet lokal am Kern, nicht auf studio (#7815)"
+
+
+def main():
+    if os.geteuid() == 0:
+        say("läuft nicht als root (#6012). Bitte als normaler Benutzer starten, etwa als alex.")
+        return ROOT_RC
+    argv = sys.argv[1:]
+    kunde = kundenbenutzer()
+    if kunde and argv and argv[0] in ("status", "log", "ping"):
+        say(f"{KUNDE_ZEILE}, also kein {argv[0]} dort")
+        return SPERR_RC
+    if argv and argv[0] == "ping" and gesperrt() is not None:
+        say(f"studio gesperrt: {gesperrt()}")
+        return SPERR_RC
+    if argv and argv[0] in ("status", "log", "ping"):
+        if (len(argv) == 2 and argv[0] in ("status", "log")
+                and re.fullmatch(r"mac-[0-9]{8}-[0-9]{6}-[a-f0-9]{6}", argv[1])):
+            return ssh(["studio-ci", argv[0], argv[1][4:]], host=MAC_HOST).returncode
+        r = ssh(["studio-ci"] + argv)
+        return r.returncode
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    grund = pausiert()
+    if grund is not None:
+        say(f"pausiert: {grund}. Bitte später erneut versuchen.")
+        return PAUSE_RC
+    extra = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, extra = argv[:i], argv[i + 1:]
+    detach = local = dry = False
+    halten = 0
+    studio_timeout = 1800
+    over = {}
+    it = iter(argv)
+    for a in it:
+        if a == "--detach":
+            detach = True
+        elif a == "--halten":
+            halten = int(next(it))
+        elif a in ("--kurz", "--normal"):
+            over["TEST_KURZ"] = "1" if a == "--kurz" else "0"
+        elif a == "--local":
+            local = True
+        elif a in ("-n", "--dry-run"):
+            dry = True
+        elif a == "--timeout":
+            studio_timeout = min(int(next(it)), 2700)
+        elif a == "--cmd":
+            over["TEST_CMD"] = next(it)  # geht durch load_conf, damit TEST_ENV auch hier gilt (#7325)
+        elif a == "--dir":
+            over["TEST_DIR"] = next(it)
+        elif a == "--setup":
+            over["TEST_SETUP"] = next(it)
+        elif a == "--teile":
+            over["TEST_TEILE"] = next(it)
+        elif a == "--prod-venv":
+            over["TEST_PROD_VENV"] = next(it)
+        elif a == "--ohne":
+            over.setdefault("_ohne", []).append(next(it))
+        elif a == "--streng":
+            over["TEST_STRENG"] = "1"
+        else:
+            sys.exit(f"studio-test: unbekannte Option {a} (Testargumente nach --)")
+    if halten and not detach:
+        sys.exit("studio-test: --halten gilt nur mit --detach")
+    timeout = min(studio_timeout, 1800)  # Lokale Läufe und Rückfall behalten ihre Grenze.
+    if kunde:
+        # Wie --local. --kurz, --detach und --streng gelten nur fuer studio und entfallen hier mit Hinweis.
+        entfaellt = [o for o, an in (("--kurz", over.get("TEST_KURZ") == "1"), ("--detach", detach),
+                                     ("--streng", over.get("TEST_STRENG") == "1")) if an]
+        say(KUNDE_ZEILE + (f", ohne {' '.join(entfaellt)}" if entfaellt else ""))
+        local, detach = True, False
+    root = repo_root()
+    conf = load_conf(root, over)
+    kurz = conf.get("kurz", False) and not local
+    if local and over.get("TEST_KURZ") == "1" and not kunde:
+        sys.exit("studio-test: --kurz braucht studio, nicht mit --local kombinieren")
+    if kurz:
+        studio_timeout = min(studio_timeout, 300)
+        conf["teile"] = min(conf["teile"], 4)
+    ws = slug(f"{agent_name()}-{root.name}")
+    if kurz:
+        ws = "kurz-" + ws  # unabhängiger Abgleich auch beim normalen Lauf desselben Agenten
+    if conf["teile"] > 1:
+        wd = root / conf["sub"]
+        pfade = [a for a in extra if not a.startswith("-") and (wd / a.split("::")[0]).exists()]
+        if pfade:  # einzelne Dateien oder Tests angegeben: nicht aufteilen, sonst kämen alle Dateien dazu
+            say(f"Pfad angegeben ({pfade[0]}), ohne Aufteilung")
+            conf["teile"] = 1
+    if local:
+        return run_local(root, conf, extra, timeout)
+    sperre = gesperrt()
+    if sperre is not None:
+        return fallback(root, conf, extra, timeout, SPERR_RC, f"studio gesperrt ({sperre})")
+
+    verteilen = not dry and mac_nutzen(conf)
+    ziel = rechenort(kurz, detach) if verteilen else HOST
+    if ziel is None:
+        return fallback(root, conf, extra, timeout, FALLBACK_RC, "kein freier Platz auf studio oder mac")
+    mac = ziel == MAC_HOST and verteilen
+    if mac:
+        # Mehrere gleichzeitige Anfragen können dasselbe freie Angebot sehen.
+        ws = f"{ws}-{uuid.uuid4().hex[:12]}"
+    extra_src = abgleich_dir(root, ws, conf)
+    rc, dt = (sync(root, ws, dry, extra_src, host=ziel) if mac else sync(root, ws, dry, extra_src))
+    if dry:
+        say(f"würde ausführen in {conf['sub']} ({conf['setup']}): {' '.join(conf['cmd'] + extra)}")
+        return rc
+    if mac and rc in (75, 255):
+        if detach:
+            return rc
+        return fallback(root, conf, extra, timeout, rc, f"mac vor Laufbeginn ausgefallen (rsync rc={rc})")
+    if rc == 255:  # nur ssh nicht erreichbar; rc 12 (z. B. Gate lehnt ab) ist ein Fehler, kein Rückfall
+        return fallback(root, conf, extra, timeout, rc, f"studio nicht erreichbar (rsync rc={rc})")
+    if rc != 0:
+        say(f"Abgleich fehlgeschlagen (rsync rc={rc})")
+        return rc
+    say(f"Abgleich {dt:.1f} s → {'mac' if mac else 'studio'}:{ws}"
+        + (f" · Versionen wie Produktion: {conf['abgleich']}" if conf.get("abgleich") else ""))
+
+    remote = ["studio-ci", "kurz" if kurz else "run", ws, conf["sub"], conf["setup"], str(studio_timeout), str(conf["wait"]),
+              "1" if detach else "0"] + ([f"teile={conf['teile']}"] if conf["teile"] > 1 else []) \
+        + ([f"halten={halten}"] if halten else []) + ["--"] + conf["cmd"] + extra
+    if mac:
+        remote[1] = "mac-" + remote[1]
+    remote_str = " ".join(shlex.quote(x) for x in remote)
+    LOGDIR.mkdir(parents=True, exist_ok=True)
+    if detach:
+        r = ssh([remote_str], capture_output=True, text=True, **({"host": ziel} if mac else {}))
+        if r.returncode != 0:
+            sys.stderr.write(r.stderr)
+            return r.returncode
+        run_id = ("mac-" if mac else "") + r.stdout.strip()
+        print(run_id)
+        say(f"läuft im Hintergrund. Stand: studio-test status {run_id} · Log: studio-test log {run_id}")
+        return 0
+    t0 = time.time()
+    logpath = LOGDIR / f"{time.strftime('%Y%m%d-%H%M%S')}-{ws}.log"
+    with open(logpath, "w") as logf:
+        p = subprocess.Popen(["ssh"] + SSH_OPTS + [ziel, remote_str], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT)
+        for line in iter(p.stdout.readline, b""):
+            s = line.decode("utf-8", "replace")
+            sys.stdout.write(s)
+            sys.stdout.flush()
+            logf.write(s)
+        rc = p.wait()
+    # Nach dem Start ist ein Transportfehler kein Beleg dafür, dass der Test nicht lief.
+    if not verteilen and rc == FALLBACK_RC:
+        return fallback(root, conf, extra, timeout, rc, "studio voll belegt")
+    if not verteilen and rc == 255:
+        return fallback(root, conf, extra, timeout, rc, "Verbindung zu studio abgebrochen")
+    say(f"rc={rc} · gesamt {time.time() - t0 + dt:.1f} s · Log {logpath}")
+    return rc
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
