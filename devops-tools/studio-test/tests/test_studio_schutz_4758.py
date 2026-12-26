@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -36,7 +37,7 @@ def gesund(monkeypatch, tmp_path):
     monkeypatch.setattr(ci, "CI", tmp_path)
     monkeypatch.setattr(ci, "GESUND_TIMEOUT_S", 0.5)
     monkeypatch.setattr(ci, "GESUND_PROBEN", [["/usr/bin/true"]])
-    monkeypatch.setattr(ci, "PS_U", ["/bin/sh", "-c", "printf 'S\\nR\\nS\\n'"])
+    monkeypatch.setattr(ci, "PS_U", ["/bin/sh", "-c", "printf '1 S\\n2 R\\n3 S\\n'"])
     monkeypatch.setattr(ci, "U_GRENZE", 2)
 
 
@@ -57,13 +58,93 @@ def test_fehlschlagende_probe(gesund, monkeypatch):
 
 
 def test_zu_viele_prozesse_in_U(gesund, monkeypatch):
-    monkeypatch.setattr(ci, "PS_U", ["/bin/sh", "-c", "printf 'U\\nU+\\nS\\n'"])
+    monkeypatch.setattr(ci, "PS_U", ["/bin/sh", "-c", "printf '1 U\\n2 U+\\n3 S\\n'"])
+    monkeypatch.setattr(ci, "time", SimpleNamespace(monotonic=time.monotonic, sleep=lambda s: None))
     assert "2 Prozesse im Zustand U" in ci.ungesund()
 
 
 def test_ein_prozess_in_U_unter_der_grenze(gesund, monkeypatch):
-    monkeypatch.setattr(ci, "PS_U", ["/bin/sh", "-c", "printf 'U\\nS\\n'"])
+    monkeypatch.setattr(ci, "PS_U", ["/bin/sh", "-c", "printf '1 U\\n2 S\\n'"])
     assert ci.ungesund() is None
+
+
+@pytest.mark.parametrize("folge, gesperrt", [
+    (["1 2 3 4 4"], False),                            # PIDs zählen, keine doppelten Zeilen
+    (["1 2 3 4 5", "6 7 8 9 10"], False),             # zwei Spitzen, andere Prozesse
+    (["1 2 3 4 5 6", "2 3 4 5 6 7", "1 3 4 5 6 7"], False),  # paarweise fünf, gemeinsam vier
+    (["1 2 3 4 5", "5 4 3 2 1", "1 2 3 4"], False),
+    (["1 2 3 4 5 6", "5 4 3 2 1", "1 2 3 4 5 7"], True),
+])
+def test_gate_prueft_dieselben_prozesse(monkeypatch, folge, gesperrt, capsys):
+    """#8720: die ganze Entscheidung im Gate, mit echten Spalten und wechselnden Zusätzen."""
+    messungen, pausen, gestartet = [], [], []
+
+    def probe(cmd, mit_ausgabe=False, **kwargs):
+        if cmd != ci.PS_U:
+            return True, "", ""
+        pids = folge[len(messungen)].split()
+        messungen.append(cmd)
+        status = ("U", "UNs", "U+")[len(messungen) - 1]
+        return True, "   97 Ss\n" + "".join(f" {pid} {status}  \n" for pid in pids), ""
+
+    monkeypatch.setenv("SSH_ORIGINAL_COMMAND", "studio-ci ping")
+    monkeypatch.setattr(ci, "_probe", probe)
+    monkeypatch.setattr(ci, "time", SimpleNamespace(monotonic=time.monotonic, sleep=pausen.append))
+    monkeypatch.setattr(ci, "main", lambda *a, **k: gestartet.append(True))
+    with pytest.raises(SystemExit) as e:
+        ci.gate()
+    assert e.value.code == (255 if gesperrt else 0)
+    assert gestartet == ([] if gesperrt else [True])
+    assert messungen == [["/bin/ps", "-axo", "pid=,stat="]] * len(folge)
+    assert pausen == [2] * (len(folge) - 1)
+    if gesperrt:
+        assert "5 Prozesse im Zustand U" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("daten", ["", "  ", "U", "123", "fehlt U", "1 Ss\n2 UNs\n?"])
+def test_unlesbare_prozessliste_sperrt(gesund, monkeypatch, daten):
+    monkeypatch.setattr(ci, "PS_U", ["/usr/bin/printf", "%s", daten])
+    assert "ps" in (ci.ungesund() or "")
+
+
+def test_fehler_beim_nachmessen_sperrt(monkeypatch):
+    antworten = iter([(True, "1 U\n2 U\n3 U\n4 U\n5 U\n", ""), (False, "", "ps rc=1")])
+    monkeypatch.setattr(ci, "_probe", lambda cmd, **kw: next(antworten) if cmd == ci.PS_U else (True, "", ""))
+    monkeypatch.setattr(ci, "time", SimpleNamespace(monotonic=time.monotonic, sleep=lambda s: None))
+    assert ci.ungesund() == "ps rc=1"
+
+
+def test_nachmessen_bleibt_in_der_frist(monkeypatch):
+    uhr = [0.0]
+    pausen = []
+
+    def probe(cmd, **kwargs):
+        uhr[0] += 2.5
+        return True, "1 U\n2 U\n3 U\n4 U\n5 U\n", ""
+
+    monkeypatch.setattr(ci, "_probe", probe)
+    monkeypatch.setattr(ci, "time", SimpleNamespace(monotonic=lambda: uhr[0], sleep=pausen.append))
+    assert "Zeitgrenze" in ci.ungesund()
+    assert not pausen
+
+
+def test_letztes_ps_erhaelt_nur_die_restzeit(monkeypatch):
+    """Die letzte Antwort kommt genau an der Grenze. Auch ein leerer U-Stand darf dann nicht freigeben."""
+    zeiten = []
+    uhr = [0.0]
+
+    def weiter(s):
+        uhr[0] += s
+
+    def lesen(timeout):
+        zeiten.append(timeout)
+        weiter(1)
+        return (b"1 S" if len(zeiten) == 5 else b"1 U\n2 U\n3 U\n4 U\n5 U"), None
+
+    monkeypatch.setattr(ci, "time", SimpleNamespace(monotonic=lambda: uhr[0], sleep=weiter))
+    monkeypatch.setattr(ci.subprocess, "Popen", lambda *a, **k: SimpleNamespace(communicate=lesen, returncode=0))
+    assert "Zeitgrenze" in ci.ungesund()
+    assert zeiten == [3, 3, 3, 3, 1]
 
 
 def test_probe_setzt_das_heimverzeichnis_ein(gesund, monkeypatch, tmp_path):

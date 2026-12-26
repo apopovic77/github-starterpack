@@ -116,8 +116,10 @@ GESUND_TIMEOUT_S = 3.0
 # Tests auch unter Linux (arkserver) laufen; die Ausgabe wird ohnehin verworfen (Cloud-Security M1, #4758).
 MOUNT = next((p for p in ("/sbin/mount", "/bin/mount") if os.path.exists(p)), "/sbin/mount")
 GESUND_PROBEN = [["/usr/bin/stat", "{HOME}"], [MOUNT]]
-PS_U = ["/bin/ps", "-axo", "stat="]
-U_GRENZE = 5                                  # ab so vielen Prozessen im Zustand U gilt der Rechner als hängend
+PS_U = ["/bin/ps", "-axo", "pid=,stat="]
+U_GRENZE = 5                                  # so viele identische PIDs in U bei allen drei Messungen
+U_ABSTAND_S = 2.0
+GESUND_GESAMT_S = 9.0                         # bisher 3 x 3 s, studio-test angebot wartet 10 s
 RC_UNGESUND = 255                             # wie "nicht erreichbar": studio-test und Pipeline rechnen selbst
 TASKPOLICY = "/usr/sbin/taskpolicy"
 # -c utility: niedrigere QoS als Jaschas Arbeit, aber auf allen Kernen. Nicht -b (Hintergrund): Das legt die Läufe unter
@@ -139,7 +141,7 @@ def first_existing(paths):
     return None
 
 
-def _probe(cmd, mit_ausgabe=False):
+def _probe(cmd, mit_ausgabe=False, *, bis=None):
     """(ok, ausgabe, grund). Wartet hoechstens GESUND_TIMEOUT_S. Ein Kind, das im Dateisystem haengt, laesst sich
     oft nicht beenden: Dann wird nicht auf es gewartet, nur gemeldet."""
     try:
@@ -148,13 +150,14 @@ def _probe(cmd, mit_ausgabe=False):
     except OSError as e:
         return False, "", f"{cmd[0]} nicht ausführbar ({type(e).__name__})"
     try:
-        aus, _ = p.communicate(timeout=GESUND_TIMEOUT_S)
+        timeout = GESUND_TIMEOUT_S if bis is None else min(GESUND_TIMEOUT_S, max(0.0, bis - time.monotonic()))
+        aus, _ = p.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         try:
             p.kill()
         except OSError:
             pass
-        return False, "", f"{os.path.basename(cmd[0])} antwortet nicht in {GESUND_TIMEOUT_S:.0f} s"
+        return False, "", f"{os.path.basename(cmd[0])} antwortet nicht in {timeout:g} s"
     if p.returncode != 0:
         return False, "", f"{os.path.basename(cmd[0])} rc={p.returncode}"
     return True, (aus or b"").decode("utf-8", "replace"), ""
@@ -162,17 +165,35 @@ def _probe(cmd, mit_ausgabe=False):
 
 def ungesund():
     """#4758 a: Grund, wenn studio gerade nicht rechnen sollte, sonst None."""
+    bis = time.monotonic() + GESUND_GESAMT_S
     for cmd in GESUND_PROBEN:
         ok, _aus, grund = _probe([str(HOME) if x == "{HOME}" else x for x in cmd])
         if not ok:
             return grund
-    ok, aus, grund = _probe(PS_U, mit_ausgabe=True)
-    if not ok:
-        return grund
-    n = sum(1 for z in aus.split() if z.startswith("U"))
-    if n >= U_GRENZE:
-        return f"{n} Prozesse im Zustand U (Grenze {U_GRENZE})"
-    return None
+
+    # #8720: Beim Start einer Suite warten oft viele verschiedene Prozesse kurz auf die Platte.
+    # Nur die PIDs zählen, die in jeder Stichprobe in U stehen. Im Normalfall genügt ein ps.
+    gemeinsam = None
+    for runde in range(3):
+        if runde:
+            if time.monotonic() + U_ABSTAND_S >= bis:
+                return "Zeitgrenze der Gesundheitsprobe vor dem Nachmessen erreicht"
+            time.sleep(U_ABSTAND_S)
+        if time.monotonic() >= bis:
+            return "Zeitgrenze der Gesundheitsprobe vor ps erreicht"
+        ok, aus, grund = _probe(PS_U, mit_ausgabe=True, bis=bis)
+        if not ok:
+            return grund
+        if time.monotonic() >= bis:
+            return "Zeitgrenze der Gesundheitsprobe bei ps erreicht"
+        zeilen = [z.split() for z in aus.splitlines() if z.strip()]
+        if not zeilen or any(len(z) != 2 or not z[0].isdecimal() for z in zeilen):
+            return "ps liefert keine lesbare Prozessliste"
+        jetzt = {int(pid) for pid, status in zeilen if status.startswith("U")}
+        gemeinsam = jetzt if gemeinsam is None else gemeinsam & jetzt
+        if len(gemeinsam) < U_GRENZE:
+            return None
+    return f"{len(gemeinsam)} Prozesse im Zustand U bei allen drei Messungen (Grenze {U_GRENZE})"
 
 
 def mit_vorrang(cmd, kurz=False):
